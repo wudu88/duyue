@@ -45,7 +45,7 @@ iOS 原生组件实现的 Legado 书源聚合搜索阅读器（Objective-C，单
 
 ## 致谢
 
-- 本项目是经朋友 **Yang**（原版「六阅」作者）授权、从零重写的阅读器，功能参照原版，代码为全新实现。
+- 本项目是根据原版『六阅』从零重写的阅读器，功能参照原版，代码为全新实现。
 - 书源格式兼容 [Legado（阅读）](https://github.com/gedoor/legado) 的书源规则。
 - 第三方听书引擎基于 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（Apache-2.0），语音模型在运行时从其官方 Release 下载。
 
