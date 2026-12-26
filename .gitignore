@@ -1,0 +1,5 @@
+build/
+*.ipa
+vendor/
+.DS_Store
+*.log
