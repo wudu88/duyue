@@ -45337,7 +45337,7 @@ static NSString *StorageBreakdownText(void){
 - (NSString*)tableView:(UITableView*)t titleForHeaderInSection:(NSInteger)s{
  return s==0?@"底栏设置":@"通用";} // 1.5 底栏设置放设置外层,加副标题(分组标题)
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{
- return s==0?5:3;} // 1.5 底栏五项直接在设置外层;1.7.11 通用只留数据管理入口(清理缓存移入数据管理)
+ return s==0?5:4;} // 1.5 底栏五项直接在设置外层;1.7.11 通用只留数据管理入口(清理缓存移入数据管理);1.8.36 关于下加GitHub行
 - (CGFloat)tableView:(UITableView*)t heightForRowAtIndexPath:(NSIndexPath*)ip{
  return (ip.section==1&&ip.row==0)?90:UITableViewAutomaticDimension;}
 - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip{
@@ -45394,6 +45394,12 @@ static NSString *StorageBreakdownText(void){
   c.textLabel.text=@"数据管理";
   c.detailTextLabel.text=@"备份 · 导入 · 清理缓存";
   c.imageView.image=[UIImage systemImageNamed:@"externaldrive"];
+  c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;return c;
+ }
+ if(ip.section==1&&ip.row==3){ // 1.8.36 GitHub链接行(关于版本号下)
+  c.textLabel.text=@"GitHub";
+  c.detailTextLabel.text=@"github.com/wudu88/duyue";
+  c.imageView.image=[UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;return c;
  }
  if(ip.section==1){
@@ -45453,6 +45459,8 @@ static NSString *StorageBreakdownText(void){
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
  [t deselectRowAtIndexPath:ip animated:YES];
+ if(ip.section==1&&ip.row==3){ // 1.8.36 系统浏览器打开GitHub仓库
+  [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/wudu88/duyue"] options:@{} completionHandler:nil];return;}
  if(ip.section==1&&ip.row==2){PushMineSetting(self,@"about");return;}
  if(ip.section==1&&ip.row==1){PushMineSetting(self,@"data");return;}
  if(ip.section==1)return; // 深浅色由行内四段开关直接切换
