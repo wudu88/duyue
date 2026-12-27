@@ -2,7 +2,7 @@
 
 iOS 原生组件实现的 Legado 书源聚合搜索阅读器（Objective-C，单文件源码 `src/main.m`，中文界面）。支持小说 / 视频 / 漫画 / 听书四类书源，聚合搜索、发现页、本地书导入、下载页手动导入一应俱全。
 
-当前版本：1.8.36（build 686），Bundle ID `com.du.reader`。
+当前版本：1.8.37（build 687），Bundle ID `com.du.reader`。
 
 ## 说明
 
