@@ -17,9 +17,18 @@
 #import <objc/runtime.h>
 #import <SherpaOnnxC/sherpa-onnx/c-api/c-api.h> // 1.7 第三方听书引擎 sherpa-onnx
 
+// 1.8.39 iOS 18+ UITabBarController 隐藏 API（16.5 SDK 头文件未声明，
+// 运行时 respondsToSelector 守卫）：属性 tabBarHidden，getter
+// isTabBarHidden，setter setTabBarHidden: / setTabBarHidden:animated:。
+// 1.8.37 误用 setIsTabBarHidden:（不存在，探针 respondsSet=0 坐实）。
+@interface UITabBarController (YueDuTabBarHidden)
+- (BOOL)isTabBarHidden;
+- (void)setTabBarHidden:(BOOL)hidden animated:(BOOL)animated;
+@end
+
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.8.32 正式版:本地书切章回翻尾页优先,探针日志关
+#define YUEDU_DEBUG_PROBE 0 // 1.8.49 正式版:跨章转场深度计数,探针日志关
 // 1.7.63 源 JS startBrowser(html) 自带播放页计数:播放页取流
 // 前后对比,源已弹解密页时不再叠 AVPlayer 播加密直链
 static volatile int gStartBrowserHTMLCount=0;
@@ -43,6 +52,8 @@ static NSString *CrashLogDir(void){
 static NSString *CrashLogPath(NSString*name){
  return [CrashLogDir() stringByAppendingPathComponent:name]; }
 static NSLock *gCrashLogLock;
+static dispatch_queue_t gCrashLogQueue; // 1.8.49 面包屑异步落盘
+static long gAnimLogLines=0,gAnimProbeEvents=0,gAnimStashCalls=0;
 static int gCrashLogFD=-1;
 static NSString *gLastReaderState; // 内存警告/异常时附带
 static BOOL gPrevCrashDetected;
@@ -56,6 +67,24 @@ static double CrashLogMemMB(void){
 static void CrashLogWrite(NSString*line){
  if(!YUEDU_DEBUG_PROBE)return; // 1.0 日志停用(代码备用)
  if(!line.length)return;
+ // 1.8.49 动画帧零重活:面包屑每翻3条(willTransition/
+ // curlPan-end/didFinish)旧版主线程同步开文件+seek+写+关,
+ // 正压动画首尾帧。普通行串行队列异步落盘,CRASH同步保序;
+ // 导出前barrier刷净。计数供ANIM-WORK探针。
+ if(![line hasPrefix:@"CRASH"]&&
+    ![NSThread.currentThread.threadDictionary[@"liuyue.logq"] boolValue]){
+  gAnimLogLines++;
+  if(!gCrashLogQueue)gCrashLogQueue=dispatch_queue_create(
+   "liuyue.crashlog",DISPATCH_QUEUE_SERIAL);
+  NSString*cp=[line copy];
+  dispatch_async(gCrashLogQueue,^{
+   NSThread.currentThread.threadDictionary[@"liuyue.logq"]=@YES;
+   CrashLogWrite(cp);
+   [NSThread.currentThread.threadDictionary
+    removeObjectForKey:@"liuyue.logq"];
+  });
+  return;
+ }
  // 1.7.49 JS-EXC 洪水限流:同行1秒内只记一次,防日志锁/落盘抢占
  // 主线程与播放器 loader 线程(看视频闪退时日志正被刷屏)
  if([line hasPrefix:@"JS-EXC"]){
@@ -94,11 +123,56 @@ static void CrashLogWrite(NSString*line){
    NSString*full=[NSString stringWithFormat:@"%@ %@\n",
     [df stringFromDate:[NSDate date]],line];
    [fh writeData:[full dataUsingEncoding:NSUTF8StringEncoding]];
-   [fh synchronizeFile]; // 立即落盘,闪退不丢最后一条
+   if([line hasPrefix:@"CRASH"])[fh synchronizeFile]; // 1.8.39 探针降密度:普通面包屑不逐条fsync防拖卡,CRASH才落盘
    [fh closeFile];
   }
  }@catch(NSException*e){}
  [gCrashLogLock unlock];
+}
+
+// 1.8.38 定向探针事件环:只记离散事件(tabbar写入/prevTail
+// 每步/落页/入仓),不随滚动刷新;内存环导出时并入探针,
+// 避免每条 synchronize 落盘拖卡翻页。正式版宏关后零事件。
+static NSMutableArray<NSString*> *gProbe138Events=nil;
+static long gProbe138Seq=0;
+static BOOL Probe138Keep(NSString*event){
+ // 1.8.39 降密度:只留 tabbar 写入与跨章关键事件,
+ // MAYBE/VALIDATE/REFERENCE/CAPTURE-START 等高频事件丢弃。
+ static NSArray*keep=nil;
+ if(!keep)keep=@[@"TABBAR-",@"CHROME-SET",@"READER-VIEW",
+  @"CROSS-",@"LAND-COMMIT",@"PREVTAIL-MEASURE-OK",
+  @"PREVTAIL-CAPTURE-STASH",@"PREVTAIL-ABORT",
+  @"PREVTAIL-CANCEL",@"TAIL-STORE-",@"BOUNDARY-STASH-",
+  @"SAFE-CHANGE",@"LEAF-SUPPLY",@"POOL-MISS",@"HOLD-RESET",
+  @"ANIM-WORK",@"LEAF-IMAGE-CHANGE",@"FRAME-LEAF"]; // 1.8.49 帧级持有叶变化
+ for(NSString*k in keep)if([event hasPrefix:k])return YES;
+ return NO;
+}
+static void Probe138Event(NSString*line){
+ if(!YUEDU_DEBUG_PROBE||!line.length)return;
+ if(!Probe138Keep(line))return;
+ gAnimProbeEvents++; // 1.8.49 ANIM-WORK计数
+ @synchronized([NSObject class]){
+  if(!gProbe138Events)gProbe138Events=[NSMutableArray array];
+  static NSDateFormatter*df=nil;
+  if(!df){ df=[NSDateFormatter new];
+   df.dateFormat=@"HH:mm:ss.SSS"; }
+  [gProbe138Events addObject:[NSString stringWithFormat:
+   @"#%ld %@ %@",++gProbe138Seq,
+   [df stringFromDate:[NSDate date]],line]];
+  while(gProbe138Events.count>800)
+   [gProbe138Events removeObjectAtIndex:0];
+ }
+}
+static NSString *Probe138ExportText(void){
+ NSMutableString*out=[NSMutableString string];
+ @synchronized([NSObject class]){
+  [out appendFormat:@"--- probe138 events count=%lu ---\n",
+   (unsigned long)gProbe138Events.count];
+  for(NSString*line in gProbe138Events)
+   [out appendFormat:@"%@\n",line];
+ }
+ return out;
 }
 static void CrashLogSignalHandler(int sig){
  // 信号上下文只用 async-signal-safe 的 write
@@ -166,13 +240,29 @@ static void CrashLogInstall(void){
      CrashLogMemMB(),gLastReaderState?:@"(none)"]);
    }];
   CrashLogWrite([NSString stringWithFormat:
-   @"session-start version=1.8.19 build=669 ios=%@ prevCrash=%d state=foreground",
+   @"session-start version=1.8.49 build=699 ios=%@ prevCrash=%d state=foreground",
    UIDevice.currentDevice.systemVersion,gPrevCrashDetected]);
  }@catch(NSException*e){}
 }
 static NSString *CrashLogTail(NSString*name,NSUInteger maxLines){
- NSString*s=[NSString stringWithContentsOfFile:CrashLogPath(name)
-  encoding:NSUTF8StringEncoding error:nil];
+ // 1.8.40 只读文件尾部2MB:日志可达MB级,整读+全行切分
+ // 是导出卡顿来源之一。
+ NSString*s=nil;
+ NSFileHandle*fh=[NSFileHandle fileHandleForReadingAtPath:
+  CrashLogPath(name)];
+ if(fh){
+  unsigned long long sz=[fh seekToEndOfFile];
+  unsigned long long cap=2*1024*1024;
+  [fh seekToFileOffset:sz>cap?sz-cap:0];
+  NSData*d=[fh readDataToEndOfFile];
+  [fh closeFile];
+  s=[[NSString alloc]initWithData:d
+    encoding:NSUTF8StringEncoding];
+  if(!s&&d.length>3) // 尾部截断可能切坏首字符,丢首行重试
+   s=[[NSString alloc]initWithData:
+     [d subdataWithRange:NSMakeRange(3,d.length-3)]
+     encoding:NSUTF8StringEncoding];
+ }
  if(!s.length)return nil;
  NSArray*lines=[s componentsSeparatedByString:@"\n"];
  if(lines.count>maxLines)
@@ -182,15 +272,17 @@ static NSString *CrashLogTail(NSString*name,NSUInteger maxLines){
 }
 // 探针导出附带:上次崩溃会话(prev)全文尾部+本次会话尾部
 static NSString *CrashLogExportText(void){
+ if(gCrashLogQueue)dispatch_sync(gCrashLogQueue,^{}); // 1.8.49 刷净异步面包屑
  NSMutableString*out=[NSMutableString string];
  [out appendFormat:@"crashLog prevCrash=%d\n",gPrevCrashDetected];
  NSString*prev=CrashLogTail(@"prev.txt",160);
  if(prev)[out appendFormat:
   @"--- crashLog prev session (crash) ---\n%@\n",prev];
- NSString*cur=CrashLogTail(@"current.txt",240);
+ NSString*cur=CrashLogTail(@"current.txt",700);
  if(cur)[out appendFormat:
   @"--- crashLog current session ---\n%@\n",cur];
  if(!prev&&!cur)[out appendString:@"crashLog (empty)\n"];
+ [out appendString:Probe138ExportText()];
  return out;
 }
 
@@ -4071,12 +4163,14 @@ static NSString *LYPackagesScript(void){
 - (NSArray*)sources{
  @synchronized(self){
  if(!_sources){
-   // 书源不内置:包内不带 sources.json,全部书源都是普通
-   // 本地源(文件导入/粘贴/新建写入同一文件),同等可编辑、
-   // 可删除、可停用。旧版数据一次性迁移:旧存储
-   // liuyue.syncedSources 与启用开关覆盖合并进本地源文件
-   // 后删除旧存储;书架/进度都按 bookSourceUrl/sourceName
-   // 关联,不动,迁移后原样命中。
+   // 1.7.40 书源不再内置:包内不带 sources.json,全部书源都是
+   // 普通本地源(文件导入/粘贴/新建/登录同步写入同一文件),
+   // 同等可编辑、可删除、可停用。旧版数据一次性迁移:
+   // 登录同步存的 liuyue.syncedSources 与启用开关覆盖合并进
+   // 本地源文件后删除旧存储;书架/进度/登录凭证都按
+   // bookSourceUrl/sourceName 关联,不动,迁移后原样命中。
+   // 登录同步链路保留:同步到的 private_source 改走
+   // importLocalSources 写本地源(见 AccountApplySync)。
    NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
    id lj=JSONParse([NSString stringWithContentsOfFile:LocalSourcesPath()
      encoding:NSUTF8StringEncoding error:nil]);
@@ -7540,6 +7634,33 @@ static NSString *ReaderLastContentRightJS(void){
 // lastRight/scrollW/inner/scrollH/字体/图片,不再native宽与
 // lastRight分两次量、几何瞬变拼出偏大页数。
 static NSString *ReaderPrevTailMeasureJS(void){
+#if YUEDU_DEBUG_PROBE
+ // 1.8.38 探针多回尾栏实际可见字数:逐字Range只统计
+ // 右界落在最后一栏的非空白字,供回翻多次直接对比。
+ return [NSString stringWithFormat:
+  @"(function(){void document.documentElement.offsetHeight;"
+  @"var a=%@;var p=0;"
+  @"for(var i=0;i<document.images.length;i++)"
+  @"if(!document.images[i].complete)p++;"
+  @"var iw=window.innerWidth||1,sx=window.scrollX||0;"
+  @"var tailX=a[0]>0?Math.floor((a[0]-1)/iw)*iw:0,tailChars=0;"
+  @"var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);"
+  @"var n;while(n=w.nextNode()){var t=n.nodeValue||'';"
+  @"if(!t.trim())continue;var pe=n.parentElement;"
+  @"if(pe&&pe.closest&&pe.closest('script,style'))continue;"
+  @"var nr=document.createRange();nr.selectNodeContents(n);"
+  @"var nrc=nr.getBoundingClientRect();"
+  @"if(nrc.right+sx<tailX)continue;"
+  @"for(var j=0;j<t.length;j++){if(/\\s/.test(t[j]))continue;"
+  @"var r=document.createRange();r.setStart(n,j);r.setEnd(n,j+1);"
+  @"var rc=r.getBoundingClientRect();"
+  @"if(rc.width>0&&rc.height>0&&rc.right+sx>tailX&&"
+  @"rc.left+sx<tailX+iw)tailChars++;}}"
+  @"return [a[0],a[1],iw,window.innerHeight,"
+  @"document.documentElement.scrollHeight,"
+  @"document.fonts.status==='loaded'?1:0,p,tailX,tailChars];})()",
+  ReaderLastContentRightJS()];
+#else
  return [NSString stringWithFormat:
   @"(function(){void document.documentElement.offsetHeight;"
   @"var a=%@;var p=0;"
@@ -7549,6 +7670,7 @@ static NSString *ReaderPrevTailMeasureJS(void){
   @"document.documentElement.scrollHeight,"
   @"document.fonts.status==='loaded'?1:0,p];})()",
   ReaderLastContentRightJS()];
+#endif
 }
 // 0.2.27/0.2.28 尾页闪章首/滑不动根源：CSS多栏滚动溢出宽不含
 // body右内边距，原始宽=页数*屏宽-边距(探针0.2.26：15页
@@ -10982,12 +11104,24 @@ static void ProbeOverlaySetHidden(BOOL hidden){
 }
 static void ProbePresentShare(UIActivityViewController*share,
                               UIViewController*from){
+ UIViewController*top=ProbeTopmostVC(from);
+ // 1.8.40 iPad分享弹窗锚点必须在可见层级:旧版锚探针
+ // 窗口按钮/隐藏探针钮,探针窗又先隐藏,弹窗锚点失效
+ // 呈现卡住且探针一起消失(真机实证)。统一锚呈现页
+ // 中心,不依赖探针钮。
+ share.popoverPresentationController.sourceView=top.view;
+ share.popoverPresentationController.sourceRect=
+  CGRectMake(top.view.bounds.size.width/2,
+   top.view.bounds.size.height/2,1,1);
+ share.popoverPresentationController.permittedArrowDirections=0;
  ProbeOverlaySetHidden(YES);
  share.completionWithItemsHandler=
   ^(UIActivityType t,BOOL done,NSArray*items,NSError*err){
    ProbeOverlaySetHidden(NO); };
- [ProbeTopmostVC(from) presentViewController:share
-   animated:YES completion:nil];
+ [top presentViewController:share animated:YES completion:^{
+  if(top.presentedViewController!=share)
+   ProbeOverlaySetHidden(NO); // 呈现失败探针立即回来
+ }];
 }
 static NSString *ProbeColorDesc(UIColor*c){
  if(!c)return nil;
@@ -11179,23 +11313,28 @@ static NSString *ProbePopupStyleDump(void){
 // 0.2.49 日志单独导出:不用先导探针。闪退重开后点「日志」
 // 直接分享崩溃日志(上次崩溃会话+本次),文件名带版本。
 - (void)logTapped{
- NSMutableString*out=[NSMutableString stringWithString:
-  @"都阅崩溃日志 1.8.19 build669\n"];
- [out appendString:CrashLogExportText()];
- NSString*path=[NSTemporaryDirectory()
-  stringByAppendingPathComponent:@"liuyue-crashlog-1.8.19.txt"];
- [out writeToFile:path atomically:YES
-  encoding:NSUTF8StringEncoding error:nil];
+ // 1.8.40 导出后台拼装:旧版主线程读整份日志+拼大串+
+ // 写文件,点日志即卡。探针钮全程不隐藏,主线程只弹分享。
  UIViewController*top=nil;
  @try{ top=[gProbeWindow.rootViewController
   performSelector:@selector(mainTopVC)]; }@catch(NSException*e){}
  if(!top)return;
- UIActivityViewController*share=[[UIActivityViewController alloc]
-  initWithActivityItems:@[[NSURL fileURLWithPath:path]]
-  applicationActivities:nil];
- share.popoverPresentationController.sourceView=gLogOverlayBtn;
- share.popoverPresentationController.sourceRect=gLogOverlayBtn.bounds;
- ProbePresentShare(share,top);
+ dispatch_async(dispatch_get_global_queue(
+   QOS_CLASS_USER_INITIATED,0),^{
+  NSMutableString*out=[NSMutableString stringWithString:
+   @"都阅探针日志 1.8.49 build699\n"];
+  [out appendString:CrashLogExportText()];
+  NSString*path=[NSTemporaryDirectory()
+   stringByAppendingPathComponent:@"liuyue-probe-log-1.8.49.txt"];
+  [out writeToFile:path atomically:YES
+   encoding:NSUTF8StringEncoding error:nil];
+  dispatch_async(dispatch_get_main_queue(),^{
+   UIActivityViewController*share=[[UIActivityViewController alloc]
+    initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+    applicationActivities:nil];
+   ProbePresentShare(share,top);
+  });
+ });
 }
 @end
 static void ProbeOverlayInstall(void){
@@ -11228,12 +11367,12 @@ static void ProbeOverlayInstall(void){
  gProbeOverlayBtn.layer.borderWidth=0;
  gProbeOverlayBtn.layer.borderColor=
    [UIColor.whiteColor colorWithAlphaComponent:0.6].CGColor;
- [gProbeOverlayBtn setTitle:@"! 1.8.19" forState:UIControlStateNormal];
+ [gProbeOverlayBtn setTitle:@"! 1.8.49" forState:UIControlStateNormal];
  [gProbeOverlayBtn setTitleColor:UIColor.whiteColor
    forState:UIControlStateNormal];
  gProbeOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.19";
+ gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.49";
  CGRect b=gProbeWindow.bounds;
  gProbeOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2,88,38);
@@ -11253,7 +11392,7 @@ static void ProbeOverlayInstall(void){
    forState:UIControlStateNormal];
  gLogOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gLogOverlayBtn.accessibilityLabel=@"崩溃日志导出 1.8.19";
+ gLogOverlayBtn.accessibilityLabel=@"探针日志导出 1.8.49";
  gLogOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2+44,88,38);
  gLogOverlayBtn.autoresizingMask=
@@ -11278,10 +11417,10 @@ static UIButton *MakePageProbeButton(id target,SEL action){
  b.layer.borderColor=UIColor.clearColor.CGColor;
  b.layer.zPosition=999; // 顶层，不被列表/海报/网页盖住
  b.userInteractionEnabled=YES;
- [b setTitle:@"! 1.8.19" forState:UIControlStateNormal];
+ [b setTitle:@"! 1.8.46" forState:UIControlStateNormal];
  [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
  b.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- b.accessibilityLabel=@"坐标探针 1.8.19";
+ b.accessibilityLabel=@"坐标探针 1.8.49";
  [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
  b.hidden=YES; // 0.2.2 单层探针：只显顶层overlay一颗，此钮仅转发导出
  return b;
@@ -11297,23 +11436,47 @@ static NSString *ProbeViewLine(NSString*name,UIView*v){
 // 0.1.234 探针明确标内外屏（用户要求）：外屏=宽<600+右栏安全区
 // (466x678/right84)；内屏=宽>=600(横951x669/竖669x951)；其余普通屏。
 static NSString *ProbeScreenForm(UIViewController*vc){
- CGSize z=vc.view.bounds.size; CGFloat r=vc.view.safeAreaInsets.right;
- if(z.width<600&&r>=60)return @"外屏";
- if(z.width>=600)return z.width>z.height?@"内屏横屏":@"内屏竖屏";
- return @"普通屏";
+ CGSize z=vc.view.bounds.size;
+ BOOL landscape=z.width>z.height;
+ if(UIDevice.currentDevice.userInterfaceIdiom==
+     UIUserInterfaceIdiomPad)
+  return landscape?@"iPad横屏":@"iPad竖屏";
+ if(YueDuWindowIsOuter(vc.view.window))return @"Duo外屏";
+ CGFloat lo=MIN(z.width,z.height),hi=MAX(z.width,z.height);
+ if((lo>=650&&lo<=690&&hi>=930&&hi<=975)||z.width>=600)
+  return landscape?@"Duo内屏横屏":@"Duo内屏竖屏";
+ return landscape?@"普通iPhone横屏":@"普通iPhone竖屏";
 }
 static NSString *ProbeScreenSlug(UIViewController*vc){
  NSString*f=ProbeScreenForm(vc);
- return [f hasPrefix:@"外"]?@"outer":([f hasPrefix:@"内"]?@"inner":@"normal");
+ if([f isEqualToString:@"iPad横屏"])return @"ipad-landscape";
+ if([f isEqualToString:@"iPad竖屏"])return @"ipad-portrait";
+ if([f isEqualToString:@"Duo外屏"])return @"duo-outer";
+ if([f isEqualToString:@"Duo内屏横屏"])return @"duo-inner-landscape";
+ if([f isEqualToString:@"Duo内屏竖屏"])return @"duo-inner-portrait";
+ return [f hasSuffix:@"横屏"]?@"iphone-landscape":@"iphone-portrait";
 }
 static void ExportPageProbe(UIViewController*vc,NSString*page,
                             NSString*slug,UIButton*btn){
  UIEdgeInsets safe=vc.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读%@页坐标探针 1.8.19 【%@】\n",page,ProbeScreenForm(vc)];
+ [out appendFormat:@"阅读%@页坐标探针 1.8.49 【%@】\n",page,ProbeScreenForm(vc)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(vc)];
  [out appendFormat:@"page=%@ vcClass=%@ title=%@\n",page,
    NSStringFromClass(vc.class),vc.title?:@""];
+ { UITabBarController*t=vc.tabBarController; UITabBar*bar=t.tabBar;
+   id hv=nil; if(t&&[t respondsToSelector:NSSelectorFromString(@"isTabBarHidden")])
+    @try{ hv=[t valueForKey:@"isTabBarHidden"]; }@catch(NSException*e){}
+   CGRect wf=bar?[bar convertRect:bar.bounds toView:nil]:CGRectZero;
+   [out appendFormat:@"probe138TabBar tabVC=%@ isTabBarHidden=%@ "
+    @"barFrameWindow=%.1f,%.1f,%.1f,%.1f hidden=%d alpha=%.2f "
+    @"sizeClass=%ld/%ld idiom=%ld\n",
+    t?NSStringFromClass(t.class):@"nil",hv?:@"nil",
+    wf.origin.x,wf.origin.y,wf.size.width,wf.size.height,
+    bar.hidden,bar.alpha,
+    (long)vc.traitCollection.horizontalSizeClass,
+    (long)vc.traitCollection.verticalSizeClass,
+    (long)UIDevice.currentDevice.userInterfaceIdiom]; }
  [out appendString:StorageBreakdownText()]; // 1.6.40 先探清分项再清理,不盲删
  [out appendFormat:@"window bounds=%@\n",
    NSStringFromCGRect(vc.view.window.bounds)];
@@ -11514,7 +11677,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
    [out appendFormat:@"downloadWebProbe:\n%@\n",wi]; }@catch(NSException*e){}
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-%@-probe-1.6-%@.txt",slug,ProbeScreenSlug(vc)]];
+   [NSString stringWithFormat:@"liuyue-%@-probe-1.8.49-%@.txt",slug,ProbeScreenSlug(vc)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -13384,6 +13547,11 @@ static void StopListeningForAutoPage(void){
 - (UIImage*)poolImageForChapter:(NSInteger)ch page:(NSInteger)pg;
 - (UIImage*)displayImageForRightPage:(NSInteger)idx;
 - (BOOL)twoColActive; - (BOOL)curlSpineMidActive;
+- (NSString*)probe138Context;
+- (NSString*)probe138TabBarState;
+- (void)probe138Event:(NSString*)event detail:(NSString*)detail;
+- (NSString*)probeImageHash:(UIImage*)img;
+- (NSString*)probe138BoundarySummary:(NSInteger)ch;
 @end
 // 0.1.52：阅读页重构第一步，只加外壳：默认全屏沉浸、三热区、底部功能区
 // （章节/书签/听书/字体，0.1.62 起为系统 UITabBar）、X 回书架。正文链路不动；
@@ -13472,12 +13640,18 @@ static void StopListeningForAutoPage(void){
  NSInteger _crossIdentityChapter,_crossIdentityCount;
  NSInteger _crossIdentityLandedPage,_crossIdentityGen;
  BOOL _crossIdentityPending,_crossIdentityCountMeasured;
+ BOOL _crossRevealPending; // 1.8.39 跨章单一揭示:身份落定+prime同图才藏PVC
  NSString*_crossIdentityState;
  NSTimeInterval _crossIdentityStartAt,_crossIdentityStableSince;
  NSInteger _crossIdentityLastGeoCount;
  CGFloat _crossIdentityLastContentW,_crossIdentityLastCaptureW;
  NSString*_poolBoundaryState;
  NSInteger _poolBoundaryWaitDir,_poolBoundaryWaitGen;
+ // 1.8.44 数据源答nil记录:PVC会缓存邻叶nil当书尽头,
+ // 池后补齐无人通知它重问=翻不动。记方向/目标/原因,
+ // 池齐且空闲时复位PVC持有叶让系统重问(见reconcilePoolMiss)。
+ NSInteger _poolMissDir,_poolMissChapter,_poolMissPage;
+ NSString*_poolMissReason,*_poolMissKey; NSTimeInterval _poolMissAt;
  NSInteger _poolBoundaryWaitChapter,_poolBoundaryWaitPage;
  NSTimeInterval _poolBoundaryWaitStartAt;
  NSInteger _foldPrepareGen,_foldPrepareAnchorPage,_foldPrepareAnchorChapter;
@@ -13522,6 +13696,8 @@ static void StopListeningForAutoPage(void){
  double _realignLastAt; NSInteger _realignLastPage,_realignLastChapter; // 0.2.61 didScroll贴回节流
  BOOL _curlRefreshScheduled,_curlQueueActive;
  BOOL _curlTransitioning,_curlProgrammatic,_curlPanActive;
+ NSInteger _curlTransitionDepth; // 1.8.49 重叠转场深度:will++/didFinish--,单BOOL会被先完成者清掉
+ CADisplayLink*_frameLeafLink; NSString*_frameLeafSig; // 1.8.49 帧级持有叶探针(只记变化)
  NSInteger _curlCaptureGen,_curlScheduleGen,_curlCapturingIndex;
  BOOL _curlCapturing,_curlCaptureRestore;
  BOOL _curlRefreshRetryPending; // 0.2.14 自愈重试只留一条链
@@ -13946,7 +14122,7 @@ BOOL _boundaryTransferStash; NSInteger _boundaryTransferDir; // 1.2.3 离章交�
 // 0.1.226 纯判定：只看给定尺寸+设置，不读当前 bounds。
 // 固定双页(sm=2)宽>=600 恒双、与字号无关；自动才看字号。
 - (BOOL)computeTwoColForSize:(CGSize)sz{
- NSDictionary*st=ReaderSettings();
+ NSDictionary*st=ReaderSettingsCachedDict(); // 1.8.49 热判定只读缓存
  NSInteger sm=[st[@"splitMode"] integerValue];
  // 0.2.39 用户定：分屏只有内屏横屏生效。外屏(466x678)
  // 与内屏竖屏(669x951)恒单页，固定双页也不例外；内屏
@@ -13964,11 +14140,11 @@ BOOL _boundaryTransferStash; NSInteger _boundaryTransferDir; // 1.2.3 离章交�
  BOOL innerLandscape=sz.width>sz.height&&sz.width>=900;
  if(sm==1||!innerLandscape)return NO;
  if(sm==2)return YES;
- return [ReaderSettings()[@"fontSize"] doubleValue]<=20;
+ return [ReaderSettingsCachedDict()[@"fontSize"] doubleValue]<=20;
 }
 - (BOOL)decideTwoColForSize:(CGSize)sz reason:(NSString*)reason{
  if(sz.width<=0||sz.height<=0)return _decidedValid?_decidedTwoCol:NO;
- NSDictionary*st=ReaderSettings();
+ NSDictionary*st=ReaderSettingsCachedDict(); // 1.8.49 同上
  BOOL tc=[self computeTwoColForSize:sz];
  _decidedTwoCol=tc; _decidedValid=YES;
  _decidedSplitMode=[st[@"splitMode"] integerValue];
@@ -14479,6 +14655,22 @@ static NSString*ReaderRGBString(NSString*hex){
 - (void)attachImage:(UIImage*)img toLeaf:(ReaderCurlPageVC*)leaf
   source:(NSString*)source{
  if(!leaf)return;
+ // 1.8.49 传送带不变量:动画调到的叶图恒与坐标一致,
+ // 动画期不换图。持有叶(在PVC持有表)已有图时,转场/
+ // 手势/程序化翻页期间任何来源(抓图收尾/刷新/入仓回填)
+ // 换图一律跳过并记探针,落页后统一刷新;旧版动画中
+ // 换图=闪一帧页面不一致。无图补图仍放行(不闪错页)。
+ if(leaf.pageImage&&img!=leaf.pageImage&&
+    (_curlTransitioning||_curlPanActive||_curlProgrammatic)&&
+    _curlPVC&&[_curlPVC.viewControllers containsObject:leaf]){
+  [self probe138Event:@"LEAF-IMAGE-CHANGE" detail:
+   [NSString stringWithFormat:
+    @"blocked src=%@ leaf=ch%ld/p%ld%@ oldHash=%@ newHash=%@",
+    source?:@"?",(long)leaf.poolChapter,(long)leaf.poolPage,
+    leaf.isBack?@"B":@"F",[self probeImageHash:leaf.pageImage],
+    [self probeImageHash:img]]];
+  return;
+ }
  if(img&&![self leafImageSizeOK:img]){
   _leafAttachRejects++;
   UIImage*rep=nil;
@@ -14603,6 +14795,117 @@ static NSString*ReaderRGBString(NSString*hex){
 // 每屏栏数：双页一跨两栏，单页一屏一栏。当前页栏=右栏
 // (双页)/本栏(单页)，外屏显示的恒是当前页栏。
 - (NSInteger)colsPerScreen{ return [self twoColActive]?2:1; }
+- (NSString*)probe138Context{
+ if(!YUEDU_DEBUG_PROBE)return @"";
+ @try{
+  CGSize z=self.view.bounds.size;
+  CGRect bf=[self readerBodyFrame];
+  UIEdgeInsets safe=self.view.safeAreaInsets;
+  UIScrollView*rsv=[self readerScrollView];
+  return [NSString stringWithFormat:
+   @"form=%@ idiom=%ld bounds=%.1fx%.1f window=%.1fx%.1f "
+   @"safe=%.1f,%.1f,%.1f,%.1f sizeClass=%ld/%ld cols=%ld "
+   @"twoCol=%d decided=%d/%d bodyFrame=%.1f,%.1f,%.1f,%.1f "
+   @"pageForm=%@ sig=%@ ch=%ld landed=ch%ld/p%ld count=%ld "
+   @"geo=%ld offset=%.1f,%.1f content=%.1fx%.1f chrome=%d",
+   ProbeScreenForm(self),
+   (long)UIDevice.currentDevice.userInterfaceIdiom,
+   z.width,z.height,self.view.window.bounds.size.width,
+   self.view.window.bounds.size.height,
+   safe.top,safe.left,safe.bottom,safe.right,
+   (long)self.traitCollection.horizontalSizeClass,
+   (long)self.traitCollection.verticalSizeClass,
+   (long)[self colsPerScreen],[self twoColActive],
+   _decidedValid,_decidedTwoCol,
+   bf.origin.x,bf.origin.y,bf.size.width,bf.size.height,
+   [self currentPageForm],[self nextHeadSigNow],
+   (long)self.index,(long)_landedChapter,
+   (long)[self landedPageIndex],(long)[self curlPageCount],
+   (long)[self geometryPageCount],
+   rsv.contentOffset.x,rsv.contentOffset.y,
+   rsv.contentSize.width,rsv.contentSize.height,_chromeVisible];
+ }@catch(NSException*e){
+  return [NSString stringWithFormat:@"contextError=%@",e.name];
+ }
+}
+- (NSString*)probe138TabBarState{
+ if(!YUEDU_DEBUG_PROBE)return @"";
+ @try{
+  UITabBarController*t=self.tabBarController;
+  UITabBar*bar=t.tabBar;
+  BOOL respondsGet=t&&[t respondsToSelector:
+   NSSelectorFromString(@"isTabBarHidden")];
+  BOOL respondsSet=t&&[t respondsToSelector:
+   NSSelectorFromString(@"setTabBarHidden:animated:")];
+  id hiddenVal=nil;
+  if(respondsGet)@try{ hiddenVal=[t valueForKey:@"isTabBarHidden"]; }
+   @catch(NSException*e){ hiddenVal=[@"KVCError:" stringByAppendingString:e.name]; }
+  CGRect wf=bar?[bar convertRect:bar.bounds toView:nil]:CGRectZero;
+  return [NSString stringWithFormat:
+   @"tabVC=%@ tabVCClass=%@ selected=%@ respondsGet=%d "
+   @"respondsSet=%d isTabBarHidden=%@ bar=%@ barFrameWindow="
+   @"%.1f,%.1f,%.1f,%.1f barFrame=%.1f,%.1f,%.1f,%.1f "
+   @"barHidden=%d barAlpha=%.2f barSuperview=%@ barWindow=%@ "
+   @"hidesBottomBarWhenPushed=%d navHidden=%d chrome=%d "
+   @"bottomBarHidden=%d bottomAlpha=%.2f bottomFrame=%.1f,%.1f,%.1f,%.1f "
+   @"sideBarHidden=%d sideAlpha=%.2f sideFrame=%.1f,%.1f,%.1f,%.1f",
+   t?@"yes":@"nil",t?NSStringFromClass(t.class):@"nil",
+   t.selectedViewController?NSStringFromClass(
+    t.selectedViewController.class):@"nil",
+   respondsGet,respondsSet,hiddenVal?:@"nil",
+   bar?@"yes":@"nil",wf.origin.x,wf.origin.y,
+   wf.size.width,wf.size.height,
+   bar.frame.origin.x,bar.frame.origin.y,
+   bar.frame.size.width,bar.frame.size.height,
+   bar.hidden,bar.alpha,
+   bar.superview?NSStringFromClass(bar.superview.class):@"nil",
+   bar.window?NSStringFromClass(bar.window.class):@"nil",
+   self.hidesBottomBarWhenPushed,
+   self.navigationController.navigationBarHidden,_chromeVisible,
+   _bottomBar.hidden,_bottomBar.alpha,
+   _bottomBar.frame.origin.x,_bottomBar.frame.origin.y,
+   _bottomBar.frame.size.width,_bottomBar.frame.size.height,
+   _sideBar.hidden,_sideBar.alpha,
+   _sideBar.frame.origin.x,_sideBar.frame.origin.y,
+   _sideBar.frame.size.width,_sideBar.frame.size.height];
+ }@catch(NSException*e){
+  return [NSString stringWithFormat:@"tabBarStateError=%@",e.name];
+ }
+}
+- (void)probe138Event:(NSString*)event detail:(NSString*)detail{
+ if(!YUEDU_DEBUG_PROBE||!Probe138Keep(event))return;
+ Probe138Event([NSString stringWithFormat:@"%@ %@ | %@",
+  event,detail?:@"",[self probe138Context]]);
+}
+- (NSString*)probe138BoundarySummary:(NSInteger)ch{
+ if(!YUEDU_DEBUG_PROBE)return @"";
+ @try{
+  NSDictionary*e=[self boundaryEntryForChapter:ch checkBody:NO];
+  if(!e)return [NSString stringWithFormat:
+   @"boundary ch=%ld entry=nil known=%ld measured=%ld",
+   (long)ch,(long)[self knownPageCountForChapter:ch],
+   (long)[self measuredPageCountForChapter:ch]];
+  NSDictionary*pages=e[@"pages"]?:@{};
+  NSArray*keys=[pages.allKeys sortedArrayUsingSelector:
+   @selector(compare:)];
+  NSInteger cnt=[e[@"count"] integerValue];
+  UIImage*tail=cnt>0?pages[@(cnt-1)]:nil;
+  NSDictionary*rec=cnt>0?e[@"records"][@(cnt-1)]:nil;
+  return [NSString stringWithFormat:
+   @"boundary ch=%ld count=%ld countMeasured=%d side=%@ "
+   @"pages=[%@] tailImg=%.1fx%.1f tailPtr=%p recForm=%@ "
+   @"recSig=%@ entrySig=%@ hash=%@ known=%ld measured=%ld",
+   (long)ch,(long)cnt,[e[@"countMeasured"] boolValue],
+   e[@"side"]?:@"-",[keys componentsJoinedByString:@","],
+   tail.size.width,tail.size.height,(void*)tail,
+   rec[@"form"]?:@"-",rec[@"sig"]?:@"-",e[@"sig"]?:@"-",
+   e[@"hash"]?:@"-", (long)[self knownPageCountForChapter:ch],
+   (long)[self measuredPageCountForChapter:ch]];
+ }@catch(NSException*e){
+  return [NSString stringWithFormat:@"boundaryError=%@",e.name];
+ }
+}
+
 - (NSInteger)currentColumnForScreen:(NSInteger)screen{
  return [self twoColActive]?screen*2+1:screen;
 }
@@ -14919,6 +15222,8 @@ static NSString*ReaderRGBString(NSString*hex){
  }
  return st;
 }
+// 1.8.41 阅读页全屏定版:safe.top是chrome/nav显隐的污染
+// 输入(显时86),不进几何身份key;right是Duo右栏形态参数保留。
 // 1.2.9 实际页几何唯一签名:只取真正画进页图/决定分栏的
 // 量(文档视口/页眉预留/单页栏几何/页内标题砖),不取
 // bounds/安全区/stitch标志本身。外屏与双页算出逐项相同
@@ -14931,8 +15236,8 @@ static NSString*ReaderRGBString(NSString*hex){
  UIEdgeInsets safe=self.view.safeAreaInsets;
  CGSize ref=[self outerRefSize];
  NSString*key=[NSString stringWithFormat:
-  @"%.0fx%.0f|%.0f|%.0f|%d|%@|%.0f|%.0fx%.0f",
-  sz.width,sz.height,safe.top,safe.right,
+  @"%.0fx%.0f|%.0f|%d|%@|%.0f|%.0fx%.0f",
+  sz.width,sz.height,safe.right,
   [self twoColActive],_poolForm?:@"-",
   [ReaderSettingsCachedDict()[@"margin"] doubleValue],
   ref.width,ref.height];
@@ -15771,7 +16076,7 @@ static NSString*ReaderRGBString(NSString*hex){
   if(_webView)_webView.hidden=NO;
   if(_textView)_textView.hidden=NO;
   if(_curlPVC){ _curlPVC.dataSource=self; _curlPVC.delegate=self;
-   _curlPVC.view.hidden=[self twoColActive]?NO:YES; }
+   _curlPVC.view.hidden=[self curlModeActive]?NO:YES; } // 1.8.43叶常显
   [self refreshSpreadView];
   [self refreshCurlHeldLeafImages:nil];
   [self alignCurlPVCToLandedIfIdle];
@@ -16367,9 +16672,11 @@ static NSString*ReaderRGBString(NSString*hex){
  return NSDate.date.timeIntervalSince1970<_readerMorphUntil;
 }
 - (NSString*)readerMorphGeometryKey{
+ // 1.8.41 全屏定版:top/bottom是chrome显隐污染,不进morph
+ // 几何身份;只留尺寸+right(Duo右栏形态参数)。
  CGSize z=self.view.bounds.size; UIEdgeInsets sf=self.view.safeAreaInsets;
- return [NSString stringWithFormat:@"%.0fx%.0f/%.0f,%.0f,%.0f,%.0f",
-  z.width,z.height,sf.top,sf.left,sf.bottom,sf.right];
+ return [NSString stringWithFormat:@"%.0fx%.0f/r%.0f",
+  z.width,z.height,sf.right];
 }
 - (void)readerMorphSettleAnimated:(NSString*)why{
  if(UIApplication.sharedApplication.applicationState!=
@@ -16396,6 +16703,44 @@ static NSString*ReaderRGBString(NSString*hex){
 }
 - (void)viewSafeAreaInsetsDidChange{
  [super viewSafeAreaInsetsDidChange];
+ // 1.8.41 SAFE-CHANGE探针(低密度:安全区真变才记一条):
+ // 核对chrome显隐时safe/bodyFrame/PVC叶frame,叶几何应恒
+ // 全屏bounds,不随safe.top=86等污染输入挤压。
+ if(YUEDU_DEBUG_PROBE){
+  UIEdgeInsets sf=self.view.safeAreaInsets;
+  static CGFloat lastT=-999,lastL=0,lastB=0,lastR=0;
+  if(fabs(sf.top-lastT)>0.5||fabs(sf.left-lastL)>0.5||
+     fabs(sf.bottom-lastB)>0.5||fabs(sf.right-lastR)>0.5){
+   lastT=sf.top; lastL=sf.left; lastB=sf.bottom; lastR=sf.right;
+   CGRect bf=[self readerBodyFrame];
+   CGRect leafF=CGRectZero; UIEdgeInsets leafSafe=UIEdgeInsetsZero;
+   for(UIViewController*vc in _curlPVC.viewControllers?:@[]){
+    if([vc isKindOfClass:ReaderCurlPageVC.class]&&
+       !((ReaderCurlPageVC*)vc).isBack){
+     leafF=vc.view.frame; leafSafe=vc.view.safeAreaInsets; break; } }
+   UIEdgeInsets pvcSafe=_curlPVC?_curlPVC.view.safeAreaInsets
+     :UIEdgeInsetsZero;
+   UIEdgeInsets pvcAdd=_curlPVC?_curlPVC.additionalSafeAreaInsets
+     :UIEdgeInsetsZero;
+   CGRect pvcF=_curlPVC?_curlPVC.view.frame:CGRectZero;
+   [self probe138Event:@"SAFE-CHANGE" detail:
+    [NSString stringWithFormat:
+     @"safe=%.1f,%.1f,%.1f,%.1f chrome=%d "
+     @"bodyFrame=%.1f,%.1f,%.1fx%.1f "
+     @"pvcFrame=%.1f,%.1f,%.1fx%.1f "
+     @"pvcSafe=%.1f,%.1f,%.1f,%.1f "
+     @"pvcAdditional=%.1f,%.1f,%.1f,%.1f "
+     @"leafFrame=%.1f,%.1f,%.1fx%.1f "
+     @"leafSafe=%.1f,%.1f,%.1f,%.1f",
+     sf.top,sf.left,sf.bottom,sf.right,_chromeVisible,
+     bf.origin.x,bf.origin.y,bf.size.width,bf.size.height,
+     pvcF.origin.x,pvcF.origin.y,pvcF.size.width,pvcF.size.height,
+     pvcSafe.top,pvcSafe.left,pvcSafe.bottom,pvcSafe.right,
+     pvcAdd.top,pvcAdd.left,pvcAdd.bottom,pvcAdd.right,
+     leafF.origin.x,leafF.origin.y,leafF.size.width,leafF.size.height,
+     leafSafe.top,leafSafe.left,leafSafe.bottom,leafSafe.right]];
+  }
+ }
  [self.view setNeedsLayout];
  [self scheduleSafeGeometryRedrawCheck]; // 1.5.25
  // 1.8.4 morph窗内安全区迟落定:功能层动画对账,不硬跳;
@@ -17262,15 +17607,32 @@ static NSString*ReaderRGBString(NSString*hex){
 // 不再因bounds尺寸不同判miss无谓重抓(冷池边界现抓量错页数
 // 回翻多跳的诱因);单屏形态single-WxH自带尺寸。
 - (NSString*)nextHeadSigNow{
- NSDictionary*st=ReaderSettings();
- return [NSString stringWithFormat:
+ // 1.8.49 签名单一真相+记忆化:边界仓每次读都现算签名
+ // (整字典拷贝+拼串),与tailSig字段重复。现nextHeadSig
+ // 为唯一排版签名,tailSig只在其后加章名;输入不变回缓存串。
+ NSDictionary*st=ReaderSettingsCachedDict();
+ NSString*form=[self currentPageForm];
+ NSString*geo=[self pageGeometrySigNow];
+ static NSString*cachedSig; static NSDictionary*cachedDict;
+ static NSString*cachedForm,*cachedGeo; static NSDictionary*cachedSrc;
+ static NSInteger cachedBubbleGen; static NSInteger cachedMode;
+ NSInteger mode=[self effectivePageMode];
+ if(cachedSig&&cachedDict==st&&cachedSrc==self.source&&
+    cachedBubbleGen==gBubbleGen&&cachedMode==mode&&
+    [cachedForm isEqualToString:form]&&
+    [cachedGeo isEqualToString:geo])
+  return cachedSig;
+ cachedSig=[NSString stringWithFormat:
   @"%ld|%.1f|%.2f|%.0f|%.0f|%@|%d|%d|%ld|%@",
   (long)[st[@"theme"] integerValue],[st[@"fontSize"] doubleValue],
   [st[@"lineHeight"] doubleValue],[st[@"paraSpacing"] doubleValue],
-  [st[@"margin"] doubleValue],[self currentPageForm],
+  [st[@"margin"] doubleValue],form,
   BubbleEnabled(self.source),[st[@"nativeDisplay"] boolValue],
-  (long)[self effectivePageMode],
-  [self pageGeometrySigNow]]; // 1.2.9 与主池/尾页同几何口径
+  (long)mode,geo]; // 1.2.9 与主池/尾页同几何口径
+ cachedDict=st; cachedSrc=self.source;
+ cachedBubbleGen=gBubbleGen; cachedMode=mode;
+ cachedForm=form; cachedGeo=geo;
+ return cachedSig;
 }
 - (void)scheduleNextHeadRetry:(double)delay{
  if(_nextHeadRetryPending)return;
@@ -17679,6 +18041,12 @@ static NSString*ReaderRGBString(NSString*hex){
  });
 }
 - (void)cancelPrevTailCapture:(NSString*)why{
+ [self probe138Event:@"PREVTAIL-CANCEL" detail:
+  [NSString stringWithFormat:
+   @"why=%@ busy=%d gen=%ld ch=%ld count=%ld state=%@ %@",
+   why,_prevTailBusy,(long)_prevTailGen,(long)_prevTailChapter,
+   (long)_prevTailCount,_prevTailState?:@"-",
+   [self probe138BoundarySummary:_prevTailChapter]]];
  if(!_prevTailBusy)return;
  _prevTailGen++; _prevTailBusy=NO; _prevTailNav=nil;
  _prevTailState=[NSString stringWithFormat:@"cancel-%@",why];
@@ -17697,13 +18065,39 @@ static NSString*ReaderRGBString(NSString*hex){
 // 瞬变几何量出的页数/抓的图入仓。
 - (BOOL)prevTailTransactionStillValid:(NSInteger)gen
   step:(NSString*)step{
- if(gen!=_prevTailGen||!_prevTailBusy)return NO;
+ if(gen!=_prevTailGen||!_prevTailBusy){
+  [self probe138Event:@"PREVTAIL-VALIDATE-SKIP" detail:
+   [NSString stringWithFormat:
+    @"step=%@ gen=%ld curGen=%ld busy=%d ch=%ld count=%ld state=%@",
+    step,(long)gen,(long)_prevTailGen,_prevTailBusy,
+    (long)_prevTailChapter,(long)_prevTailCount,
+    _prevTailState?:@"-"]];
+  return NO;
+ }
  CGRect bf=[self readerBodyFrame];
  BOOL sigOK=!_prevTailSig||
   [_prevTailSig isEqualToString:[self nextHeadSigNow]];
  BOOL frameOK=_captureWebView&&
   fabs(_captureWebView.frame.size.width-bf.size.width)<=2&&
   fabs(_captureWebView.frame.size.height-bf.size.height)<=2;
+ [self probe138Event:@"PREVTAIL-VALIDATE" detail:
+  [NSString stringWithFormat:
+   @"step=%@ gen=%ld ch=%ld count=%ld need=%ld sigOK=%d "
+   @"frameOK=%d txSig=%@ nowSig=%@ captureFrame=%.1f,%.1f,%.1f,%.1f "
+   @"bodyFrame=%.1f,%.1f,%.1f,%.1f captureOffset=%.1f,%.1f "
+   @"captureContent=%.1fx%.1f state=%@ %@",
+   step,(long)gen,(long)_prevTailChapter,(long)_prevTailCount,
+   (long)_prevTailNeed,sigOK,frameOK,_prevTailSig?:@"-",
+   [self nextHeadSigNow],_captureWebView.frame.origin.x,
+   _captureWebView.frame.origin.y,_captureWebView.frame.size.width,
+   _captureWebView.frame.size.height,bf.origin.x,bf.origin.y,
+   bf.size.width,bf.size.height,
+   [(UIScrollView*)[_captureWebView valueForKey:@"scrollView"] contentOffset].x,
+   [(UIScrollView*)[_captureWebView valueForKey:@"scrollView"] contentOffset].y,
+   [(UIScrollView*)[_captureWebView valueForKey:@"scrollView"] contentSize].width,
+   [(UIScrollView*)[_captureWebView valueForKey:@"scrollView"] contentSize].height,
+   _prevTailState?:@"-",
+   [self probe138BoundarySummary:_prevTailChapter]]];
  if(sigOK&&frameOK)return YES;
  _prevTailBusy=NO; _prevTailNav=nil;
  _prevTailState=[NSString stringWithFormat:
@@ -17761,6 +18155,14 @@ static NSString*ReaderRGBString(NSString*hex){
   return;
  }
  _prevTailCapturePage=page;
+ [self probe138Event:@"PREVTAIL-CAPTURE-START" detail:
+  [NSString stringWithFormat:
+   @"gen=%ld ch=%ld page=%ld remaining=%ld count=%ld need=%ld "
+   @"retries=%ld state=%@ %@",
+   (long)gen,(long)_prevTailChapter,(long)page,
+   (long)remaining,(long)_prevTailCount,(long)_prevTailNeed,
+   (long)_prevTailPageRetries,_prevTailState?:@"-",
+   [self probe138BoundarySummary:_prevTailChapter]]];
  UIScrollView*csv=[_captureWebView valueForKey:@"scrollView"];
  CGFloat w=[self readerBodyFrame].size.width; // 1.2.1 双页页距466
  CGFloat maxX=MAX(0,csv.contentSize.width-w);
@@ -17783,6 +18185,22 @@ static NSString*ReaderRGBString(NSString*hex){
   // 倒抓第一张尾页快照回章首,相邻防毒因尾-1未抓拦不住)。
   UIScrollView*csv2=[st->_captureWebView valueForKey:@"scrollView"];
   BOOL drift=fabs(csv2.contentOffset.x-tx)>2;
+  [st probe138Event:@"PREVTAIL-CAPTURE-DONE" detail:
+   [NSString stringWithFormat:
+    @"gen=%ld ch=%ld page=%ld remaining=%ld count=%ld "
+    @"targetOffset=%.1f actualOffset=%.1f,%.1f drift=%d "
+    @"img=%.1fx%.1f imgHash=%@ blank=%d retries=%ld "
+    @"captureContent=%.1fx%.1f state=%@ %@",
+    (long)gen,(long)st->_prevTailChapter,(long)page,
+    (long)remaining,(long)st->_prevTailCount,tx,
+    csv2.contentOffset.x,csv2.contentOffset.y,drift,
+    painted.size.width,painted.size.height,
+    [st probeImageHash:painted],
+    painted?[st snapshotIsPureBlank:painted]:1,
+    (long)st->_prevTailPageRetries,
+    csv2.contentSize.width,csv2.contentSize.height,
+    st->_prevTailState?:@"-",
+    [st probe138BoundarySummary:st->_prevTailChapter]]];
   BOOL staleHead=painted&&st->_prevTailHeadImg&&page>1&&
    st->_prevTailCount>2&&
    [st snapshotDiffFraction:painted
@@ -17807,9 +18225,21 @@ static NSString*ReaderRGBString(NSString*hex){
    NSString*title=st->_prevTailChapter>=0&&
      st->_prevTailChapter<(NSInteger)st.chapters.count
      ?st.chapters[st->_prevTailChapter][@"name"]:@"";
+   [st probe138Event:@"PREVTAIL-CAPTURE-STASH" detail:
+    [NSString stringWithFormat:
+     @"gen=%ld ch=%ld page=%ld count=%ld countMeasured=1 "
+     @"offset=%.1f imgHash=%@ before=%@",
+     (long)gen,(long)st->_prevTailChapter,(long)page,
+     (long)st->_prevTailCount,csv2.contentOffset.x,
+     [st probeImageHash:painted],
+     [st probe138BoundarySummary:st->_prevTailChapter]]];
    [st stashBoundaryImage:painted chapter:st->_prevTailChapter
      page:page count:st->_prevTailCount countMeasured:YES
      hash:st->_prevTailBodyHash title:title];
+   [st probe138Event:@"PREVTAIL-CAPTURE-STASHED" detail:
+    [NSString stringWithFormat:@"gen=%ld ch=%ld page=%ld after=%@",
+     (long)gen,(long)st->_prevTailChapter,(long)page,
+     [st probe138BoundarySummary:st->_prevTailChapter]]];
    if(page==st->_prevTailCount-1){
     [st storeTailImage:painted chapter:st->_prevTailChapter
       count:st->_prevTailCount countMeasured:YES
@@ -17864,7 +18294,7 @@ static NSString*ReaderRGBString(NSString*hex){
   if(![st prevTailTransactionStillValid:gen step:@"measureDone"])
    return;
   BOOL ready=NO; NSString*key=nil;
-  CGFloat lr=0,cw=0;
+  CGFloat lr=0,cw=0,tailX=0; NSInteger tailChars=-1;
   if(!err&&[result isKindOfClass:NSArray.class]&&
      [result count]>=7){
    lr=[result[0] doubleValue]; cw=[result[1] doubleValue];
@@ -17877,7 +18307,35 @@ static NSString*ReaderRGBString(NSString*hex){
     fabs(ih-st->_captureWebView.frame.size.height)<=2&&
     [result[5] integerValue]==1&&
     [result[6] integerValue]==0;
+   if([result count]>=9){
+    tailX=[result[7] doubleValue];
+    tailChars=[result[8] integerValue];
+   }
   }
+  [st probe138Event:@"PREVTAIL-MEASURE" detail:
+   [NSString stringWithFormat:
+    @"gen=%ld ch=%ld attempt=%ld stableIn=%ld lastKey=%@ "
+    @"ready=%d key=%@ lr=%.1f cw=%.1f pageW=%.1f tailX=%.1f "
+    @"tailChars=%ld inner=%.1fx%.1f scrollH=%.1f fonts=%@ "
+    @"pendingImages=%@ err=%@ known=%ld measured=%ld "
+    @"captureFrame=%.1f,%.1f,%.1f,%.1f state=%@ %@",
+    (long)gen,(long)st->_prevTailChapter,(long)attempt,
+    (long)stable,lastKey?:@"-",ready,key?:@"-",lr,cw,w,
+    tailX,(long)tailChars,
+    [result count]>=4?[result[2] doubleValue]:0,
+    [result count]>=4?[result[3] doubleValue]:0,
+    [result count]>=5?[result[4] doubleValue]:0,
+    [result count]>=6?result[5]:@"-",
+    [result count]>=7?result[6]:@"-",
+    err.localizedDescription?:@"-",
+    (long)[st knownPageCountForChapter:st->_prevTailChapter],
+    (long)[st measuredPageCountForChapter:st->_prevTailChapter],
+    st->_captureWebView.frame.origin.x,
+    st->_captureWebView.frame.origin.y,
+    st->_captureWebView.frame.size.width,
+    st->_captureWebView.frame.size.height,
+    st->_prevTailState?:@"-",
+    [st probe138BoundarySummary:st->_prevTailChapter]]];
   NSInteger st2=(ready&&lastKey&&[key isEqualToString:lastKey])
    ?stable+1:0;
   if(st2<1){
@@ -17914,6 +18372,16 @@ static NSString*ReaderRGBString(NSString*hex){
   st->_prevTailState=[NSString stringWithFormat:
    @"measure-ok ch=%ld measured=%ld knownLowerBound=%ld",
    (long)st->_prevTailChapter,(long)cnt,(long)known];
+  [st probe138Event:@"PREVTAIL-MEASURE-OK" detail:
+   [NSString stringWithFormat:
+    @"gen=%ld ch=%ld attempt=%ld raw=%ld real=%ld cnt=%ld "
+    @"known=%ld lr=%.1f cw=%.1f pageW=%.1f tailX=%.1f "
+    @"tailChars=%ld tailOffset=%.1f need=%ld %@",
+    (long)gen,(long)st->_prevTailChapter,(long)attempt,
+    (long)raw,(long)real,(long)cnt,(long)known,lr,cw,w,
+    tailX,(long)tailChars,MAX(0,(cnt-1)*w),
+    (long)st->_prevTailNeed,
+    [st probe138BoundarySummary:st->_prevTailChapter]]];
   st->_prevTailCount=MAX(1,cnt);
   if(st->_prevTailCount>2)[st capturePrevTailReference:gen];
   else [st capturePrevTailPage:st->_prevTailCount-1
@@ -17924,6 +18392,11 @@ static NSString*ReaderRGBString(NSString*hex){
 // 并入边界仓库;尾页与它同图即拒收。参考抓不到不挡倒抓,
 // 偏移贴回+漂移重试仍在。
 - (void)capturePrevTailReference:(NSInteger)gen{
+ [self probe138Event:@"PREVTAIL-REFERENCE-START" detail:
+  [NSString stringWithFormat:@"gen=%ld ch=%ld count=%ld state=%@ %@",
+   (long)gen,(long)_prevTailChapter,(long)_prevTailCount,
+   _prevTailState?:@"-",
+   [self probe138BoundarySummary:_prevTailChapter]]];
  if(![self prevTailTransactionStillValid:gen step:@"reference"])
   return;
  UIScrollView*csv=[_captureWebView valueForKey:@"scrollView"];
@@ -17940,6 +18413,14 @@ static NSString*ReaderRGBString(NSString*hex){
   if(![st prevTailTransactionStillValid:gen step:@"referenceDone"])
    return;
   UIImage*painted=[st spreadCroppedPageImage:img];
+  [st probe138Event:@"PREVTAIL-REFERENCE-DONE" detail:
+   [NSString stringWithFormat:
+    @"gen=%ld ch=%ld count=%ld img=%.1fx%.1f hash=%@ blank=%d %@",
+    (long)gen,(long)st->_prevTailChapter,
+    (long)st->_prevTailCount,painted.size.width,
+    painted.size.height,[st probeImageHash:painted],
+    painted?[st snapshotIsPureBlank:painted]:1,
+    [st probe138BoundarySummary:st->_prevTailChapter]]];
   if(painted&&![st snapshotIsPureBlank:painted]){
    // 1.2.7 参考图只留内存到尾3验完:旧版stash进尾侧仓
    // 同一次按尾3修剪被删,防毒检查查不到=死检查。
@@ -17950,6 +18431,15 @@ static NSString*ReaderRGBString(NSString*hex){
  }];
 }
 - (void)maybePreCapturePrevChapterTail{
+ [self probe138Event:@"PREVTAIL-MAYBE" detail:
+  [NSString stringWithFormat:
+   @"index=%ld landed=%ld busy=%d prevCh=%ld prevCount=%ld "
+   @"state=%@ prevBoundary=%@ curBoundary=%@",
+   (long)self.index,(long)[self landedPageIndex],_prevTailBusy,
+   (long)_prevTailChapter,(long)_prevTailCount,
+   _prevTailState?:@"-",
+   [self probe138BoundarySummary:self.index-1],
+   [self probe138BoundarySummary:self.index]]];
  if(self.index<=0)return;
  if([self landedPageIndex]>8){ // 1.2.7 与下一章remain<=8对称
   _prevTailState=[NSString stringWithFormat:
@@ -17985,6 +18475,20 @@ static NSString*ReaderRGBString(NSString*hex){
   NSInteger needPages=MIN([self prevTailNeedPages],cnt); // 1.8.32 单页只需尾页
   // 1.8.37 未实测count只是下限,尾图可能不是真尾页:
   // 不ready-cache短路,走倒抓量页数复验后才就绪。
+  // 1.8.44 尾图齐但页数未实测:复验只在尾页是临近回翻
+  // 目标时跑(单页章首/双页落<=2,栏数参数推导)。落章尾
+  // 时旧版立刻倒抓复验占抓图层0.7s、补池被延后反复取消
+  // 重启(1.8.43探针gen20/22取消gen24才完),供叶本已齐
+  // 却堵后台队列。远离章首认已知下限就绪,翻近章首时
+  // maybe入口再复验,不冒充实测。
+  if(have>=needPages&&![e[@"countMeasured"] boolValue]&&
+     ![self prevTailEssentialNow]&&![self prevTailBackTargetNow]){
+   _prevTailChapter=prev; _prevTailCount=cnt; _prevTailNeed=have;
+   _prevTailState=[NSString stringWithFormat:
+     @"ready-known-deferVerify ch=%ld count=%ld tailPages=%ld landed=%ld",
+     (long)prev,(long)cnt,(long)have,(long)[self landedPageIndex]];
+   return;
+  }
   if(have>=needPages&&[e[@"countMeasured"] boolValue]){
    _prevTailChapter=prev; _prevTailCount=cnt;
    _prevTailNeed=have;
@@ -18079,6 +18583,12 @@ static NSString*ReaderRGBString(NSString*hex){
     @"wait-capturing ch=%ld",(long)prev];
   [self schedulePrevTailRetry:0.15]; return;
  }
+ [self probe138Event:@"PREVTAIL-START" detail:
+  [NSString stringWithFormat:
+   @"prev=%ld miss=%@ entryCount=%ld need=%ld landed=%ld %@",
+   (long)prev,missWhy,(long)cnt,(long)[self prevTailNeedPages],
+   (long)[self landedPageIndex],
+   [self probe138BoundarySummary:prev]]];
  _prevTailBusy=YES; _prevTailChapter=prev;
  _prevTailHeadImg=nil; _prevTailPageRetries=0; // 1.0.8
  // 1.1.6 双页备尾3页入边界仓库;1.8.32 单页只备尾页
@@ -18139,6 +18649,11 @@ static NSString*ReaderRGBString(NSString*hex){
    ReaderVC*st=ws;
    if(!st||gen!=st->_prevTailGen||!st->_prevTailBusy)return;
    if(st.index!=fromChapter||st->_chapterCrossing){
+    [st probe138Event:@"PREVTAIL-ABORT" detail:
+     [NSString stringWithFormat:
+      @"reason=chapterChanged gen=%ld prev=%ld from=%ld index=%ld crossing=%d %@",
+      (long)gen,(long)prev,(long)fromChapter,(long)st.index,
+      st->_chapterCrossing,[st probe138BoundarySummary:prev]]];
     st->_prevTailBusy=NO;
     st->_prevTailState=@"abort-chapterChanged";
     [st schedulePrevTailRetry:0.4]; return; }
@@ -18148,6 +18663,11 @@ static NSString*ReaderRGBString(NSString*hex){
    // 尾页图与落地页无关,抓完入边界仓库即可;形态/排版
    // 已变则签名不符,作废重抓不入错格式池。
    if(![sig isEqualToString:[st nextHeadSigNow]]){
+    [st probe138Event:@"PREVTAIL-ABORT" detail:
+     [NSString stringWithFormat:
+      @"reason=formChanged gen=%ld prev=%ld txSig=%@ nowSig=%@ %@",
+      (long)gen,(long)prev,sig,[st nextHeadSigNow],
+      [st probe138BoundarySummary:prev]]];
     st->_prevTailBusy=NO;
     st->_prevTailState=@"abort-formChanged";
     [st schedulePrevTailRetry:0.4]; return; }
@@ -18168,6 +18688,17 @@ static NSString*ReaderRGBString(NSString*hex){
    [st->_captureWebView layoutIfNeeded];
    UIScrollView*csv=[st->_captureWebView valueForKey:@"scrollView"];
    [csv setContentOffset:CGPointZero animated:NO];
+   [st probe138Event:@"PREVTAIL-LOAD-DOC" detail:
+    [NSString stringWithFormat:
+     @"gen=%ld prev=%ld sig=%@ bodyHash=%@ docLen=%lu "
+     @"captureFrame=%.1f,%.1f,%.1f,%.1f %@",
+     (long)gen,(long)prev,sig,st->_prevTailBodyHash?:@"-",
+     (unsigned long)doc.length,
+     st->_captureWebView.frame.origin.x,
+     st->_captureWebView.frame.origin.y,
+     st->_captureWebView.frame.size.width,
+     st->_captureWebView.frame.size.height,
+     [st probe138BoundarySummary:prev]]];
    st->_prevTailNav=((id(*)(id,SEL,id,id))objc_msgSend)
      (st->_captureWebView,@selector(loadHTMLString:baseURL:),
       doc,capBase);
@@ -18263,18 +18794,42 @@ static NSString*ReaderRGBString(NSString*hex){
 }
 // 1.8.37 iPad 阅读页主 tabbar 常显修复：iPad 顶部浮动 tabbar
 // 不受 hidesBottomBarWhenPushed 控制（那只管底部栏），须用
-// iOS 18 的 UITabBarController.isTabBarHidden 隐藏全形态 tabbar。
+// iOS 18 的 setTabBarHidden:animated: 隐藏全形态 tabbar。
 // 阅读页在屏期间主 tabbar 恒隐藏（功能栏替 tabbar 定版），
 // 与 chrome 显隐无关；本方法是唯一写入者，退出阅读才恢复。
 - (void)syncMainTabBarHidden:(BOOL)hidden{
+ [self syncMainTabBarHidden:hidden source:@"unknown"];
+}
+- (void)syncMainTabBarHidden:(BOOL)hidden source:(NSString*)source{
  UITabBarController*t=self.tabBarController;
- if(!t||![t respondsToSelector:@selector(setIsTabBarHidden:)])return;
- if([[t valueForKey:@"isTabBarHidden"] boolValue]!=hidden)
-  [t setValue:@(hidden) forKey:@"isTabBarHidden"];
+ [self probe138Event:@"TABBAR-WRITE-BEFORE" detail:
+  [NSString stringWithFormat:@"source=%@ wantHidden=%d %@",
+   source,hidden,[self probe138TabBarState]]];
+ if(!t||![t respondsToSelector:@selector(setTabBarHidden:animated:)]){
+  [self probe138Event:@"TABBAR-WRITE-SKIP" detail:
+   [NSString stringWithFormat:@"source=%@ wantHidden=%d %@",
+    source,hidden,[self probe138TabBarState]]];
+  return;
+ }
+ if(t.isTabBarHidden!=hidden)
+  [t setTabBarHidden:hidden animated:NO];
+ [self probe138Event:@"TABBAR-WRITE-AFTER" detail:
+  [NSString stringWithFormat:@"source=%@ wantHidden=%d %@",
+   source,hidden,[self probe138TabBarState]]];
+ __weak typeof(self)ws=self;
+ dispatch_async(dispatch_get_main_queue(),^{
+  ReaderVC*st=ws; if(!st)return;
+  [st probe138Event:@"TABBAR-WRITE-NEXTRUNLOOP" detail:
+   [NSString stringWithFormat:@"source=%@ wantHidden=%d %@",
+    source,hidden,[st probe138TabBarState]]];
+ });
 }
 - (void)setChromeVisible:(BOOL)visible animated:(BOOL)animated{
+ [self probe138Event:@"CHROME-SET" detail:
+  [NSString stringWithFormat:@"visible=%d animated=%d %@",
+   visible,animated,[self probe138TabBarState]]];
  _chromeVisible=visible;
- [self syncMainTabBarHidden:YES]; // 1.8.37 阅读页主tabbar恒隐藏
+ [self syncMainTabBarHidden:YES source:@"setChromeVisible"]; // 1.8.37 阅读页主tabbar恒隐藏
  // 0.1.75：导航栏透明悬浮随功能层显隐；extendedLayout + 固定
  // content inset，呼出不挤正文、不跳动
  [self applyTransparentNavBar];
@@ -18294,9 +18849,12 @@ static NSString*ReaderRGBString(NSString*hex){
 }
 - (void)viewWillAppear:(BOOL)animated{
  [super viewWillAppear:animated];
+ [self probe138Event:@"READER-VIEWWILLAPPEAR" detail:
+  [NSString stringWithFormat:@"animated=%d %@",
+   animated,[self probe138TabBarState]]];
  [self applyReaderTheme]; // 标题胶囊/悬浮按钮颜色与当前主题对齐
  [self syncBottomBarAppearance]; // 此时 tabBarController 已就绪，复制主 tabbar 样式
- [self syncMainTabBarHidden:YES]; // 1.8.37 iPad顶部tabbar同隐藏
+ [self syncMainTabBarHidden:YES source:@"viewWillAppear"]; // 1.8.37 iPad顶部tabbar同隐藏
  [self applyTransparentNavBar];
  [self.navigationController
    setNavigationBarHidden:!_chromeVisible
@@ -18305,8 +18863,11 @@ static NSString*ReaderRGBString(NSString*hex){
 }
 - (void)viewDidAppear:(BOOL)animated{
  [super viewDidAppear:animated];
+ [self probe138Event:@"READER-VIEWDIDAPPEAR" detail:
+  [NSString stringWithFormat:@"animated=%d %@",
+   animated,[self probe138TabBarState]]];
  _readerOnScreen=YES; [self applyReaderTheme]; // 1.4.20 上屏后才同步窗口主题
- [self syncMainTabBarHidden:YES]; // 1.8.37 转场落定后复查
+ [self syncMainTabBarHidden:YES source:@"viewDidAppear"]; // 1.8.37 转场落定后复查
  [self restartAutoPageTimer]; // 1.7.12
  [self syncCurlMode]; // 0.1.154：上屏后才建仿真卷页层
  if(_openingGate){ // 0.2.16 门控盖住卷页层，渲染好才显
@@ -18331,8 +18892,13 @@ static NSString*ReaderRGBString(NSString*hex){
  [self saveReadingProgressForce:YES]; // 0.1.180 退出阅读存章内位置
  // 1.8.37 真正离开阅读页才恢复主 tabbar；推下一页不恢复，
  // 交互式返回取消时 viewWillAppear 会重新隐藏。
+ [self probe138Event:@"TABBAR-VIEWWILLDISAPPEAR" detail:
+  [NSString stringWithFormat:
+   @"movingFromParent=%d beingDismissed=%d animated=%d %@",
+   self.isMovingFromParentViewController,self.isBeingDismissed,
+   animated,[self probe138TabBarState]]];
  if(self.isMovingFromParentViewController||self.isBeingDismissed)
-  [self syncMainTabBarHidden:NO];
+  [self syncMainTabBarHidden:NO source:@"viewWillDisappear-leave"];
  // 推目录/返回详情时恢复导航栏默认外观；tabbar 由 hidesBottomBarWhenPushed 管理
  [self restoreNavBarAppearance];
  [self.navigationController setNavigationBarHidden:NO animated:animated];
@@ -18527,12 +19093,16 @@ static NSString*ReaderRGBString(NSString*hex){
  [wv layoutIfNeeded];
  WKSnapshotConfiguration*cfg=[WKSnapshotConfiguration new];
  cfg.rect=wv.bounds;
- // 0.2.36 章界卡顿:prime只为强制栅格化+48x72采样比对,
- // 全分辨率快照白耗。半宽快照栅格化与diff判据不变,
- // 章尾/章首落页揭示更快。半宽图不回填页缓存(见purge)。
- cfg.snapshotWidth=@(MAX(1.0,wv.bounds.size.width/2.0));
+ // 1.8.40 prime快照与页图抓取同参数(封顶scale+
+ // afterScreenUpdates):旧半宽快照与全宽叶图栅格密度
+ // 不同,48x72采样diff恒~0.03,揭示换图肉眼跳(1.8.39
+ // 探针diff=0.030/0.029实证)。同参数diff应归零。
+ [self applyPageSnapshotCap:cfg webView:wv];
+ cfg.afterScreenUpdates=YES;
  [wv takeSnapshotWithConfiguration:cfg
-  completionHandler:^(UIImage*img,NSError*err){ once(img); }];
+  completionHandler:^(UIImage*img,NSError*err){
+   once([self renormalizeCappedSnapshot:img
+     width:wv.bounds.size.width]); }];
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
    (int64_t)(0.6*NSEC_PER_SEC)),dispatch_get_main_queue(),
   ^{ once(nil); });
@@ -18613,7 +19183,7 @@ static NSString*ReaderRGBString(NSString*hex){
    st->_primeVerifyState=[NSString stringWithFormat:
      @"prime-nil-reveal page=%ld attempt=%ld",(long)page,(long)attempt];
    done(YES,-1,nil,NO); return; }
-  if(img&&!staleMain&&attempt>=2){
+  if(img&&!staleMain&&attempt>=2&&!st->_crossRevealPending){
    st->_primeVerifyState=[NSString stringWithFormat:
      @"poison-expected-mismatch page=%ld diff=%.3f attempt=%ld",
      (long)page,diff,(long)attempt];
@@ -19218,7 +19788,7 @@ static NSString*ReaderRGBString(NSString*hex){
  // 0.3.9 回前台不藏双页系统叶:藏了先露拼图/正文几何,
  // 揭示再切系统叶=右侧左移。同0.3.7重绘systemPair例外。
  if(_curlPVC&&!_curlTransitioning&&!_pageAnimating&&
-    !([self twoColActive]&&[self curlModeActive]&&_body.length))
+    !([self curlModeActive]&&_body.length))
   _curlPVC.view.hidden=YES;
  // 1.0.4 后台换模式无viewWillTransition回调:退后台尺寸
  // (_bgCacheBounds)与回前台尺寸真变,合成hold走同一对账
@@ -19255,8 +19825,7 @@ static NSString*ReaderRGBString(NSString*hex){
    _sizeTransitioning=NO;
    if(_curlPVC){ _curlPVC.dataSource=self;
     _curlPVC.delegate=self;
-    if(!([self twoColActive]&&[self curlModeActive]&&
-         _body.length))
+    if(!([self curlModeActive]&&_body.length))
      _curlPVC.view.hidden=YES; }
    if(_decidedValid&&
       [self computeTwoColForSize:cur]!=_decidedTwoCol)
@@ -19268,7 +19837,7 @@ static NSString*ReaderRGBString(NSString*hex){
    // 单独露面=移位/叠加。双页仿真在此恢复系统叶显形;
    // 非双页仿真保持藏PVC露正文。随后前台盖复查撤盖时
    // revealForegroundCover再同帧refresh一次兜底。
-   if([self twoColActive]&&[self curlModeActive]&&_body.length){
+   if([self curlModeActive]&&_body.length){
     if(_curlPVC)_curlPVC.view.hidden=NO;
     [self refreshSpreadView];
    }else if(_curlPVC)_curlPVC.view.hidden=YES;
@@ -20164,7 +20733,34 @@ static NSString*ReaderRGBString(NSString*hex){
  if(changed)_truthState=[NSString stringWithFormat:
    @"committed landed=ch%ld/p%ld chapter=%ld",
    (long)ch,(long)idx,(long)self.index];
- if(changed){
+ if(changed)[self probe138Event:@"LAND-COMMIT" detail:
+  [NSString stringWithFormat:
+   @"landed=ch%ld/p%ld index=%ld count=%ld geo=%ld known=%ld "
+   @"measured=%ld offset=%.1f,%.1f targetOffset=%.1f,%.1f "
+   @"crossPending=%d crossCh=%ld crossCount=%ld crossMeasured=%d "
+   @"poolCrossDir=%ld poolCrossFrom=%ld poolCrossTarget=%ld "
+   @"sysLeaf=ch%ld/p%ld boundary=%@",
+   (long)ch,(long)idx,(long)self.index,(long)count,
+   (long)[self geometryPageCount],
+   (long)[self knownPageCountForChapter:ch],
+   (long)[self measuredPageCountForChapter:ch],
+   [self readerScrollView].contentOffset.x,
+   [self readerScrollView].contentOffset.y,
+   [self curlOffsetForIndex:idx].x,[self curlOffsetForIndex:idx].y,
+   _crossIdentityPending,(long)_crossIdentityChapter,
+   (long)_crossIdentityCount,_crossIdentityCountMeasured,
+   (long)_poolCrossDir,(long)_poolCrossFromChapter,
+   (long)_poolCrossTargetChapter,(long)_poolCrossLandedChapter,
+   (long)_poolCrossLandedPage,
+   [self probe138BoundarySummary:ch]]];
+  // 1.8.49 落页探针瘦身:删每落页的tabbar全状态+上一章
+  // 边界摘要(tabbar已修好恒隐藏,重复拼串压落页帧)
+ if(changed&&_crossIdentityPending&&
+    _crossIdentityChapter==ch){
+  // 1.8.39 pending期落点提交只记真相,不作废队列/不prune/
+  // 不预抓/不重排,防落点页被换图跳页;settled后统一补
+  [self updateListenMark];
+ }else if(changed){
   _curlScheduleGen++; // 旧落地页队列作废,按新落地页重排
   [self pruneCurlCacheWindow];
   // 1.5.32 近章界边界先行:旧序先排邻页队列占抓图层,
@@ -20517,8 +21113,8 @@ static NSString*ReaderRGBString(NSString*hex){
  NSInteger cnt=0;
  NSDictionary*e=[self boundaryEntryForChapter:ch checkBody:NO];
  cnt=MAX(cnt,[e[@"count"] integerValue]);
- NSDictionary*te=[self tailEntryForChapter:ch];
- cnt=MAX(cnt,[te[@"count"] integerValue]);
+ // 1.8.49 删重复查询:尾仓1.2.3已并入边界仓,tailEntry
+ // count恒等于边界count,旧版每查页数走边界仓两遍。
  if(_crossIdentityChapter==ch)
   cnt=MAX(cnt,_crossIdentityCount);
  return cnt;
@@ -20610,13 +21206,18 @@ static NSString*ReaderRGBString(NSString*hex){
 - (void)reconcilePVCVisibilitySettled:(NSString*)why{
  if(!_curlPVC||_sizeTransitioning||_curlTransitioning||
     _curlPanActive||_curlProgrammatic||_poolCrossDir)return;
- if([self twoColActive]&&[self curlModeActive]&&_body.length&&
+ // 1.8.43 仿真叶常显定版(用户拍板):单页与双页同口径,
+ // 池中叶图唯一显示真相,永不揭示活正文。旧单页静止藏
+ // PVC露正文+跨章揭示事务(身份等待/prime diff/held)是
+ // 跨章卡跳共同来源,整套删除;形态只剩栏数参数。
+ if([self curlModeActive]&&_body.length&&
     ![self settingsPreviewPending]){
   if(_curlPVC.viewControllers.count){
    _curlPVC.view.hidden=NO; _curlPVC.view.alpha=1;
-  }else [self refreshSpreadView]; // 无持有叶先按当前跨设叶显形
- }else if(![self twoColActive]&&!_crossIdentityPending)
-  _curlPVC.view.hidden=YES; // 1.7.88 单页跨章身份未落定(contentW旧章7319->新章6650)不藏叶,hideCurlPVCWhenSettled等画完同图揭示;旧对账收尾同帧藏叶露未画完活页稳定闪一下
+  }else if([self twoColActive])[self refreshSpreadView];
+  else [self resetCurlToCurrentPage]; // 无持有叶按落地页设叶显形
+ }else if(![self curlModeActive])
+  _curlPVC.view.hidden=YES;
 }
 - (void)forceReaderRepaint:(NSString*)why
   invalidateSnapshots:(BOOL)inv{
@@ -20648,15 +21249,13 @@ static NSString*ReaderRGBString(NSString*hex){
    // 同口径):延迟重绘在跨章收尾清标志后执行,旧版误藏PVC,
    // 露出叶下居中排版、偏移0的主正文章首一帧。双页仿真
    // 时重绘只清盖/JS重排,绝不藏PVC;有持有叶时保持显形。
-   BOOL systemPair=[st twoColActive]&&[st curlModeActive]&&
-     st->_body.length&&![st settingsPreviewPending]; // 1.5.25 预览期不显旧叶
+   BOOL systemPair=[st curlModeActive]&&
+     st->_body.length&&![st settingsPreviewPending]; // 1.5.25 预览期不显旧叶;1.8.43仿真叶常显单双同口径
    if(systemPair){
     if(st->_curlPVC&&st->_curlPVC.viewControllers.count){
      st->_curlPVC.view.hidden=NO; st->_curlPVC.view.alpha=1;
     }
-   }else if(st->_curlPVC&&![st twoColActive])
-    st->_curlPVC.view.hidden=YES; // 1.7.85 双页不藏叶(见对账)
-   else [st reconcilePVCVisibilitySettled:@"repaint"];
+   }else [st reconcilePVCVisibilitySettled:@"repaint"];
   }
   // 1.1.6 重绘(JS双rAF)不清池:清池只认格式/身份变,
   // 已在换池/身份判定处原子清;此处再清是多余操作,
@@ -20692,173 +21291,35 @@ static NSString*ReaderRGBString(NSString*hex){
  });
 }
 - (void)hideCurlPVCWhenSettled{
- if(_poolCrossDir)return; // 0.2.92 池跨章落点揭示统一收尾
- // 0.2.83 双页静态拼图同图揭示,PVC立即撤,书脊阴影不拖尾
- if([self twoColActive]&&!_curlTransitioning&&!_curlPanActive&&!_curlProgrammatic){
-  [self refreshSpreadView]; // 0.2.94 系统左右叶常显,不撤换拼图
-  [self bringReaderHeaderFooterToFront]; [self scheduleCurlCacheRefresh]; return; }
- NSInteger gen=++_curlRevealGen;
- NSInteger idx=[self landedPageIndex];
- NSTimeInterval start=CACurrentMediaTime();
+ // 1.8.43 揭示事务整套删除:旧版单页落页后等身份落定+
+ // prime验图diff+held重试才藏PVC揭示活正文,跨章耗时
+ // 0.3-1s压翻页帧=卡,揭示换层=跳。现仿真叶常显,落点
+ // 即完成;切章/身份/补池全后台记账不挡画面。方法名保留
+ // 兼容既有收尾调用点,语义改为叶常显收尾。
+ if(_poolCrossDir)return;
+ _curlRevealGen++; // 作废旧揭示事务回调
+ BOOL wasCross=_crossRevealPending;
+ _crossRevealPending=NO;
+ if([self curlModeActive]&&_body.length&&
+    ![self settingsPreviewPending]){
+  if(_curlPVC&&_curlPVC.viewControllers.count){
+   _curlPVC.view.hidden=NO; _curlPVC.view.alpha=1;
+  }else if([self twoColActive])[self refreshSpreadView];
+  else [self resetCurlToCurrentPage];
+ }else if(_curlPVC&&![self curlModeActive])
+  _curlPVC.view.hidden=YES;
+ _curlRevealState=@"leafResident";
+ [self bringReaderHeaderFooterToFront];
+ // 补池重活延后出落页帧,同一入口续跑
  __weak typeof(self)ws=self;
- __block void(^check)(void)=nil;
- __weak __block void(^weakCheck)(void)=nil;
- void(^hide)(NSString*)=^(NSString*how){
-  ReaderVC*st=ws;
-  if(!st||gen!=st->_curlRevealGen)return;
-  // 1.7.85 双页落页不藏系统叶(常显定版),只单页藏PVC露正文
-  if(st->_curlPVC&&![st twoColActive])st->_curlPVC.view.hidden=YES;
-  [st pruneCurlCacheWindow]; // 0.2.48 PVC藏后才清memo/页VC
-  st->_curlRevealState=[NSString stringWithFormat:
-    @"hidden-%@ page=%ld",how,(long)idx];
-  // 0.2.3 撤 PVC 同帧恢复原生标题页脚
-  [st bringReaderHeaderFooterToFront];
-  [st refreshSpreadView]; // 0.2.40 落页静态跨先定版
-  [st reconcilePVCVisibilitySettled:@"landingHide"];
-  [st scheduleCurlCacheRefresh]; // 双页同外屏落页即补8页窗
-  if([st twoColActive])
-   [st forceReaderRepaint:@"landing" invalidateSnapshots:NO];
- };
- check=^{
-  ReaderVC*st=ws;
-  if(!st||gen!=st->_curlRevealGen)return;
-  if(st->_curlTransitioning||st->_curlPanActive||
-     st->_curlProgrammatic)return; // 新转场已接管，不撤
-  if([st landedPageIndex]!=idx)return;
-  BOOL timedOut=CACurrentMediaTime()-start>=1.5;
-  // 0.2.22 旧版固定0.05s就藏PVC，不核对正文偏移/绘制：
-  // 回上一章落末页时正文偏移可能被WebKit钳回/刷回章首、
-  // 或尾页还没画完，PVC一藏就闪章首再被贴回。现PVC
-  // (落点页图)一直盖到偏移=落点页且双rAF真画完才藏；
-  // 偏移不对先在PVC下贴回。看门狗1.5s贴回后藏不卡死。
-  if([st columnPagedActive]&&
-     [st curlIndexForCurrentOffset]!=idx){
-   if(st->_chapterLoading||
-      st->_restoreInFlight){
-    if(!timedOut){
-     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-       (int64_t)(0.08*NSEC_PER_SEC)),
-       dispatch_get_main_queue(),weakCheck);
-     return;
-    }
-   }
-   [st setReaderOffsetIfNeeded:[st curlOffsetForIndex:idx]];
-   st->_curlRevealState=[NSString stringWithFormat:
-     @"reapplied page=%ld",(long)idx];
-   if(!timedOut){
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-      (int64_t)(0.08*NSEC_PER_SEC)),
-      dispatch_get_main_queue(),weakCheck);
-    return;
-   }
-  }
-  // 0.2.36 章界卡顿:边界落页后面还有prime验图真把关,
-  // paint竞速300ms在PVC盖下rAF节流常吃满,与prime串行
-  // 重复等待。竞速收至60ms,画没画完由prime diff判定。
-  [st waitWebPaintRace:60 then:^(NSString*how){
-   ReaderVC*s2=ws;
-   if(!s2||gen!=s2->_curlRevealGen)return;
-   if(s2->_curlTransitioning||s2->_curlPanActive||
-      s2->_curlProgrammatic)return;
-   if([s2 landedPageIndex]!=idx)return;
-   if([s2 columnPagedActive]&&
-      [s2 curlIndexForCurrentOffset]!=idx&&
-      CACurrentMediaTime()-start<1.5){
-    [s2 setReaderOffsetIfNeeded:[s2 curlOffsetForIndex:idx]];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-      (int64_t)(0.08*NSEC_PER_SEC)),
-      dispatch_get_main_queue(),weakCheck);
-    return;
-   }
-   // 0.2.28 返回上一章尾页仍闪章首：rAF在PVC盖下触发
-   // 不等于尾栏tile已栅格化，PVC一藏首帧露章首旧tile。
-   // 边界落页(首/末页，含跨章返回)藏PVC前先takeSnapshot
-   // 强制主正文按落点偏移栅格化，prime完复核再藏；
-   // 不是加盖，是揭示前确保正文真画完。普通页不加此步。
-   NSInteger cnt=[s2 curlPageCount];
-   // 0.2.41 双页揭示的是拼图层不是主正文单页:主tile与
-   // 单页图比对因标题/居中恒差7-10%(探针0.2.40),prime
-   // 误判毒图清掉好缓存。双页跳过prime,拼图同图揭示。
-   if([s2 twoColActive]){
-    [s2 refreshSpreadView];
-    hide([how stringByAppendingString:@"-spreadNoPrime"]);
-    return;
-   }
-   if([s2 columnPagedActive]&&cnt>1&&(idx==0||idx==cnt-1)){
-    UIImage*expected=[s2 curlUsableCacheImage:idx]?:
-      [s2 boundaryImageForChapter:s2.index page:idx checkBody:YES];
-    [s2 primeAndVerifyMainTileForPage:idx expected:expected
-      deadline:start+6.0 done:^(BOOL ok,double diff,
-        UIImage*mainImg,BOOL poison){
-     ReaderVC*s3=ws;
-     if(!s3||gen!=s3->_curlRevealGen)return;
-     if(s3->_curlTransitioning||s3->_curlPanActive||
-        s3->_curlProgrammatic)return;
-     if([s3 landedPageIndex]!=idx)return;
-     if(poison){
-      // expected是章首毒图,主正文已是真落点:清毒后
-      // 立即藏PVC揭示主图,不再把毒盖亮满重试期。
-      [s3 purgePoisonedPageImage:idx replacement:mainImg];
-      hide([how stringByAppendingFormat:
-        @"-primed-poisonPurged diff=%.3f",diff]);
-      return; }
-     if(!ok&&expected&&
-        CACurrentMediaTime()-start<6.0){
-      // 主tile真旧且未画好:不揭示, PVC叶子(真落点图)
-      // 继续盖着,稍后再验;6s硬上限防永久盖。
-      s3->_curlRevealState=[NSString stringWithFormat:
-        @"held-mismatch page=%ld diff=%.3f",(long)idx,diff];
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.4*NSEC_PER_SEC)),
-        dispatch_get_main_queue(),weakCheck);
-      return; }
-     if([s3 columnPagedActive]&&
-        [s3 curlIndexForCurrentOffset]!=idx&&
-        CACurrentMediaTime()-start<1.5){
-      [s3 setReaderOffsetIfNeeded:[s3 curlOffsetForIndex:idx]];
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.08*NSEC_PER_SEC)),
-        dispatch_get_main_queue(),weakCheck);
-      return;
-     }
-     hide([how stringByAppendingFormat:@"-primed%@ diff=%.3f",
-       ok?@"":@"-mismatch",diff]);
-    }];
-    return;
-   }
-   // 1.2.19 普通页落地空白闪:池图好但正文tile未画完就
-   // 撤叶子露空白。撤前快照正文当前页,空白则叶子继续
-   // 盖着催重画重试(上限1.5s),非空白才撤。
-   // 1.6.12 paint竞速已回raf=双rAF真画完,再prime快照
-   // 验空白是重复等待且与补抓快照抢栅格化,正翻落页
-   // 一卡一拍;仅raf-timeout/fail未确认画完才prime验。
-   if([s2 columnPagedActive]&&![how isEqualToString:@"raf"]){
-    [s2 primeMainWebTileImageThen:^(UIImage*img){
-     ReaderVC*s3=ws;
-     if(!s3||gen!=s3->_curlRevealGen)return;
-     if(s3->_curlTransitioning||s3->_curlPanActive||
-        s3->_curlProgrammatic)return;
-     if([s3 landedPageIndex]!=idx)return;
-     if(img&&[s3 snapshotIsPureBlank:img]&&
-        CACurrentMediaTime()-start<1.5){
-      s3->_curlRevealState=[NSString stringWithFormat:
-        @"held-blankMain page=%ld",(long)idx];
-      [s3->_webView setNeedsDisplay];
-      [s3->_webView.layer setNeedsDisplay];
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.08*NSEC_PER_SEC)),
-        dispatch_get_main_queue(),weakCheck);
-      return; }
-     hide([how stringByAppendingString:@"-mainPainted"]);
-    }];
-    return;
-   }
-   hide(how);
-  }];
- };
- weakCheck=check;
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-   (int64_t)(0.05*NSEC_PER_SEC)),dispatch_get_main_queue(),check);
+   (int64_t)(0.12*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  ReaderVC*st=ws; if(!st)return;
+  if(wasCross)[st seedBoundaryPagesForCurrentChapter];
+  [st pruneCurlCacheWindow];
+  [st scheduleCurlCacheRefresh];
+  if(wasCross)[st maybePrefetchAdjacentChapters];
+ });
 }
 - (NSString*)curlSig{
  // 0.1.154：签名不含 contentSize。本地 EPUB 图片在 didFinish 后
@@ -21008,6 +21469,15 @@ static NSString*ReaderRGBString(NSString*hex){
 // 反推并锁定(_poolPhaseChapter认章,防残留套别章)。
 - (NSInteger)crossLandingPageForDir:(NSInteger)dir
   count:(NSInteger)count{
+ [self probe138Event:@"CROSS-LANDING-CALC" detail:
+  [NSString stringWithFormat:
+   @"dir=%ld count=%ld index=%ld phase=%ld phaseCh=%ld "
+   @"parity=%ld known=%ld measured=%ld boundary=%@",
+   (long)dir,(long)count,(long)self.index,(long)_poolPhase,
+   (long)_poolPhaseChapter,(long)_spreadParity,
+   (long)[self knownPageCountForChapter:self.index],
+   (long)[self measuredPageCountForChapter:self.index],
+   [self probe138BoundarySummary:self.index]]];
  if(count<1)return 0;
  if(![self twoColActive])return dir>0?0:count-1;
  // 0.3.6 回翻相位:目标章页数已知时相位=(旧章右页奇偶+
@@ -21377,6 +21847,19 @@ static NSString*ReaderRGBString(NSString*hex){
 // right/left页号 vs cacheKeys vs missing vs lHash/rHash。
 - (void)logReaderState:(NSString*)event force:(BOOL)force{
  if(!YUEDU_DEBUG_PROBE)return; // 1.6.12 正式版不拼全状态串/哈希
+ // 1.8.49 动画期短行:willTransition/curlPan-end正压动画
+ // 首尾帧,全状态串(60字段+排序+哈希)改短行;落页
+ // didFinish全状态保留,探针LAND-COMMIT/LEAF-SUPPLY不变。
+ if([self readerFlipAnimating]&&
+    ([event hasPrefix:@"willTransition"]||
+     [event hasPrefix:@"curlPan-end"])){
+  CrashLogWrite([NSString stringWithFormat:
+   @"%@ ch=%ld landed=ch%ld/p%ld trans=%d pan=%d",
+   event,(long)self.index,(long)_landedChapter,
+   (long)[self landedPageIndex],_curlTransitioning,
+   _curlPanActive]);
+  return;
+ }
  // 0.2.49 非强制面包屑节流:旧版每次refreshSpreadView都拼
  // 全状态串+哈希采样+synchronizeFile落盘,抓图/拼图期主线
  // 程被日志占满,内存418-592MB时叠加分配=信号11放大器。
@@ -21767,7 +22250,25 @@ static NSString*ReaderRGBString(NSString*hex){
 // 居中书脊左右独立叶:align 1左页贴左/2右页贴右
 - (ReaderCurlPageVC*)curlLeafVCForIndex:(NSInteger)idx
   align:(NSInteger)align{
- ReaderCurlPageVC*page=idx>=0?_curlPages[@(idx)]:nil;
+ // 1.8.46 传送带不变量:负页不造假叶。章首左叶恒上章
+ // 尾页真实坐标+尾图;尾页数未实测时左叶无身份空白,
+ // 数据源对负页答空,不被系统当一页消费跳过真尾。
+ if(idx<0){
+  if(self.index>0){
+   NSInteger pcnt=[self poolPageCountForChapter:self.index-1];
+   if(pcnt>0){
+    ReaderCurlPageVC*tail=[self poolLeafVCForChapter:self.index-1
+      page:pcnt-1 align:align back:NO];
+    if(tail)return tail;
+   }
+  }
+  ReaderCurlPageVC*blank=[ReaderCurlPageVC new];
+  blank.pageIndex=-1; blank.poolChapter=-1;
+  blank.poolPage=-1; blank.poolSeq=-9999;
+  blank.view.backgroundColor=self.view.backgroundColor;
+  return blank;
+ }
+ ReaderCurlPageVC*page=_curlPages[@(idx)];
  // 0.2.93 同poolLeafVCForChapter:池中已有本章该页叶就
  // 复用同一实例,不让同一逻辑页双实例轮换偏移叶序。
  if(!page&&idx>=0&&_poolLeafPages)
@@ -21868,10 +22369,7 @@ static NSString*ReaderRGBString(NSString*hex){
  if(ch==self.index)return [self curlPageCount];
  NSDictionary*e=[self boundaryEntryForChapter:ch checkBody:NO];
  NSInteger cnt=[e[@"count"] integerValue];
- if(cnt>0)return cnt;
- NSDictionary*te=[self tailEntryForChapter:ch];
- cnt=[te[@"count"] integerValue];
- return cnt>0?cnt:0;
+ return cnt>0?cnt:0; // 1.8.49 同known:删tailEntry重复查询
 }
 // 1.7.92 单页叶几何唯一对账:横切竖后池图/落定叶全对,
 // 动画外层盖页(pending/背面叶)不完整=叶实例复用横屏
@@ -21953,8 +22451,23 @@ static NSString*ReaderRGBString(NSString*hex){
 }
 - (BOOL)poolAfterChapter:(NSInteger)ch page:(NSInteger)pg
   outChapter:(NSInteger*)outCh outPage:(NSInteger*)outPg{
- // 1.2.2 下限期本章下一页恒同章,池图有无决定答不答页
+ if(pg<0)return NO; // 1.8.46 同poolBefore,负页不虚构坐标
+ // 1.8.44 下限期删无条件同章判定:落尾页(pg=known-1)时
+ // 旧版虚构同章p{known},下章首叶明明在池却答空,PVC把
+ // nil缓存成书尽头,身份落定后也不重问=跨章回翻后卡住
+ // (1.8.43探针56.231 dsAfter from=2B ret=nil,池boundaryF
+ // ready)。下限只证明pg+1<known时同章;到已知尾页认活
+ // 文档几何:几何>pg+1还有同章页,几何==known尾页是真尾
+ // 下一页=下章首;几何未撑开(<known)暂同章等池,落定后
+ // reconcilePoolMiss复位PVC重问,不永久答空。
  if(ch==self.index&&[self crossIdentityCountIsLowerBound]){
+  NSInteger known=_crossIdentityCount;
+  if(pg+1<known){ *outCh=ch; *outPg=pg+1; return YES; }
+  NSInteger geo=[self geometryPageCount];
+  if(pg+1<geo){ *outCh=ch; *outPg=pg+1; return YES; }
+  if(geo>=known&&pg>=geo-1&&
+     ch+1<(NSInteger)self.chapters.count){
+   *outCh=ch+1; *outPg=0; return YES; }
   *outCh=ch; *outPg=pg+1; return YES; }
  NSInteger cnt=[self poolPageCountForChapter:ch];
  if(cnt>0&&pg+1<cnt){ *outCh=ch; *outPg=pg+1; return YES; }
@@ -21962,28 +22475,34 @@ static NSString*ReaderRGBString(NSString*hex){
  // 一章首页,不是不存在的p1。旧版ch==index+1无条件pg+1,
  // 章尾竖切横落尾跨后下一跨=[下章p0,不存在的p1],
  // dsAfter恒nil直接卡住翻不动,且无人备再下一章。
- if(cnt>0&&pg>=cnt-1&&ch+1<(NSInteger)self.chapters.count){
+ // 1.8.44 非本章count可能是入仓下限(page+1)非实测总页数,
+ // 下限尾页不冒充真尾跳章;实测才跨到再下一章,未实测
+ // 暂认同章下一页等池(图缺答空走POOL-MISS复位链)。
+ if(cnt>0&&pg>=cnt-1&&ch+1<(NSInteger)self.chapters.count&&
+    (ch==self.index||[self measuredPageCountForChapter:ch]>0)){
   *outCh=ch+1; *outPg=0; return YES; }
- if(cnt<=0&&ch>self.index){ *outCh=ch; *outPg=pg+1; return YES; }
+ if(ch>self.index){ *outCh=ch; *outPg=pg+1; return YES; }
  return NO;
 }
 - (BOOL)poolBeforeChapter:(NSInteger)ch page:(NSInteger)pg
   outChapter:(NSInteger*)outCh outPage:(NSInteger*)outPg{
- // 1.7.94 假-1叶(上章尾页占位)前一页是尾-1,不是尾页本身
- if(pg<0){
-  if(ch<=0)return NO;
-  NSInteger pcnt=MAX([self poolPageCountForChapter:ch-1],
-   [self knownPageCountForChapter:ch-1]);
-  if(pcnt>=2){ *outCh=ch-1; *outPg=pcnt-2; return YES; }
-  if(pcnt==1&&ch>=2){
-   NSInteger ppc=[self poolPageCountForChapter:ch-2];
-   if(ppc>0){ *outCh=ch-2; *outPg=ppc-1; return YES; } }
-  return NO;
- }
+ // 1.8.46 删假-1叶映射:旧版把-1占位叶当前一页=尾-1,
+ // 系统链消费到它就跳过真尾页落尾-1(1.8.44探针#163
+ // 回翻sysLeaf=ch50/p1应p2)。供叶坐标必须真实章/页,
+ // 负页无坐标答空走POOL-MISS,不虚构邻页。
+ if(pg<0)return NO;
  if(pg>0){ *outCh=ch; *outPg=pg-1; return YES; }
  if(ch>0){ // 1.7.93 同poolAfter:任意章首前一页=前章尾页
   NSInteger cnt=[self poolPageCountForChapter:ch-1];
-  if(cnt>0){ *outCh=ch-1; *outPg=cnt-1; return YES; } }
+  if(cnt>0){ *outCh=ch-1; *outPg=cnt-1; return YES; }
+  // 1.8.44 页数未实测但尾侧页图已入仓:最大页号即已知
+  // 尾页下限,供叶不因count=0答空(同poolAfter下限口径)。
+  NSDictionary*e=[self boundaryEntryForChapter:ch-1
+    checkBody:NO];
+  if([e[@"side"] isEqualToString:@"tail"]){
+   NSInteger mx=-1;
+   for(NSNumber*k in e[@"pages"])mx=MAX(mx,k.integerValue);
+   if(mx>=0){ *outCh=ch-1; *outPg=mx; return YES; } } }
  return NO;
 }
 - (NSInteger)poolDistanceFromLandedChapter:(NSInteger)ch
@@ -22039,6 +22558,19 @@ static NSString*ReaderRGBString(NSString*hex){
  // 叶序不偏移一格(偏移=左右互换)。登记回池表保持身份。
  if(!page&&!back&&ch==self.index&&pg>=0)
   page=_curlPages[@(pg)];
+ // 1.8.49 持有实例不改坐标复用:实例正被PVC持有且坐标
+ // 与请求不同(跨章同页号残留),改身份+换图会让动画中
+ // 的持有叶闪成另一页;造新实例,持有叶不动。
+ if(page&&_curlPVC&&
+    [_curlPVC.viewControllers containsObject:page]&&
+    (page.poolChapter!=ch||page.poolPage!=pg||page.isBack!=back)){
+  [self probe138Event:@"LEAF-IMAGE-CHANGE" detail:
+   [NSString stringWithFormat:
+    @"heldReuseBlocked held=ch%ld/p%ld%@ want=ch%ld/p%ld%@",
+    (long)page.poolChapter,(long)page.poolPage,
+    page.isBack?@"B":@"F",(long)ch,(long)pg,back?@"B":@"F"]];
+  page=[ReaderCurlPageVC new];
+ }
  if(!page){ page=[ReaderCurlPageVC new]; }
  _poolLeafPages[key]=page;
  if(!back&&ch==self.index&&pg>=0){
@@ -22115,6 +22647,58 @@ static NSString*ReaderRGBString(NSString*hex){
    landed:[self landedPageIndex] state:&state];
  _poolBoundaryState=state;
  return coords!=nil;
+}
+
+// 1.8.44 供叶等待统一记录+池齐复位:数据源答nil不是终局,
+// PVC缓存nil后池补齐也不会重问。答空只记账并触发后台补池,
+// 不挡翻页入口;池齐且空闲时复位持有叶一次让系统重问邻叶。
+// 形态只给栏数参数,单双页同一条链。
+- (void)notePoolMissDir:(NSInteger)dir chapter:(NSInteger)ch
+  page:(NSInteger)pg reason:(NSString*)reason{
+ NSString*key=[NSString stringWithFormat:@"%ld|%ld|%ld|%@|%ld|%ld",
+  (long)dir,(long)ch,(long)pg,reason,(long)self.index,
+  (long)[self landedPageIndex]];
+ NSTimeInterval now=CACurrentMediaTime();
+ if([key isEqualToString:_poolMissKey]&&now-_poolMissAt<1.0)return;
+ _poolMissKey=key; _poolMissAt=now;
+ _poolMissDir=dir; _poolMissChapter=ch; _poolMissPage=pg;
+ _poolMissReason=reason;
+ [self probe138Event:@"POOL-MISS" detail:
+  [NSString stringWithFormat:
+   @"dir=%ld target=ch%ld/p%ld reason=%@ landed=ch%ld/p%ld "
+   @"count=%ld geo=%ld crossPending=%d crossMeasured=%d "
+   @"prevCount=%ld nextCount=%ld queue=%d capturing=%d "
+   @"prevTailBusy=%d nextHeadBusy=%d",
+   (long)dir,(long)ch,(long)pg,reason,(long)self.index,
+   (long)[self landedPageIndex],(long)[self curlPageCount],
+   (long)[self geometryPageCount],_crossIdentityPending,
+   _crossIdentityCountMeasured,
+   (long)[self poolPageCountForChapter:self.index-1],
+   (long)[self poolPageCountForChapter:self.index+1],
+   _curlQueueActive,_curlCapturing,_prevTailBusy,_nextHeadBusy]];
+}
+- (void)reconcilePoolMissIfReady:(NSString*)why{
+ if(!_poolMissDir||!_curlPVC||![self curlModeActive])return;
+ if(_curlTransitioning||_curlPanActive||_curlProgrammatic||
+    _pageAnimating||_poolCrossDir||_chapterCrossing||
+    _sizeTransitioning)return; // 动画中不复位,落页/池齐再对账
+ NSInteger dir=_poolMissDir;
+ NSInteger tch=0,tpg=0;
+ BOOL ok=dir>0?[self poolAfterChapter:self.index
+     page:[self landedPageIndex] outChapter:&tch outPage:&tpg]
+   :[self poolBeforeChapter:self.index
+     page:[self landedPageIndex] outChapter:&tch outPage:&tpg];
+ if(!ok||![self poolImageForChapter:tch page:tpg])return;
+ [self probe138Event:@"POOL-MISS-READY" detail:
+  [NSString stringWithFormat:
+   @"dir=%ld was=ch%ld/p%ld %@ now=ch%ld/p%ld why=%@ "
+   @"landed=ch%ld/p%ld waited=%.2f",
+   (long)dir,(long)_poolMissChapter,(long)_poolMissPage,
+   _poolMissReason?:@"-",(long)tch,(long)tpg,why,
+   (long)self.index,(long)[self landedPageIndex],
+   CACurrentMediaTime()-_poolMissAt]];
+ _poolMissDir=0; _poolMissKey=nil; _poolMissReason=nil;
+ [self resetCurlToCurrentPageForce:YES]; // 让PVC丢弃缓存的nil重问邻叶(唯一强制重设)
 }
 
 // 1.1.4 跨章身份原子切换:页数/边界槽(nextHead/prevTail/
@@ -22212,13 +22796,20 @@ static NSString*ReaderRGBString(NSString*hex){
  _crossIdentityCount=known;
  _crossIdentityLandedPage=
   (_poolCrossLandedChapter==target)?_poolCrossLandedPage:-1;
- _crossIdentityPending=YES;
+ _crossIdentityPending=YES; _crossRevealPending=YES;
  _crossIdentityGen++;
  _crossIdentityStartAt=CACurrentMediaTime();
  _crossIdentityStableSince=0;
  _crossIdentityLastGeoCount=-1;
  _crossIdentityLastContentW=-1;
  _crossIdentityLastCaptureW=-1;
+ [self probe138Event:@"CROSS-IDENTITY-BEGIN" detail:
+  [NSString stringWithFormat:
+   @"dir=%ld target=%ld known=%ld measured=%d sysLeaf=ch%ld/p%ld boundary=%@",
+   (long)dir,(long)target,(long)known,
+   _crossIdentityCountMeasured,(long)_poolCrossLandedChapter,
+   (long)_poolCrossLandedPage,
+   [self probe138BoundarySummary:target]]];
  _crossIdentityState=[NSString stringWithFormat:
   @"pending dir=%ld ch=%ld known=%ld measured=%d landed=%ld",
   (long)dir,(long)target,(long)known,
@@ -22226,16 +22817,20 @@ static NSString*ReaderRGBString(NSString*hex){
   (long)_crossIdentityLandedPage];
 }
 - (BOOL)crossIdentityBlocksCapture{
- if(_crossIdentityCountMeasured&&_crossIdentityCount<=1)return NO; // 1.4 单页卷名章不阻塞补抓
- return _crossIdentityPending&&
-  _crossIdentityChapter==self.index;
+ // 1.8.43 身份降后台记账,不再门控抓图/显示
+ return NO;
 }
 - (void)scheduleCrossIdentitySettle{
  if(!_crossIdentityPending)return;
  NSInteger gen=_crossIdentityGen;
  __weak typeof(self)ws=self;
+ // 1.8.43 落点后30ms轮询身份落定:旧120ms一轮,落章首
+ // 后约250ms才settled,用户下一翻已启动,揭示被迫拖到
+ // p1落页后与prime/seed/prune/预抓同帧=卡一下(1.8.41
+ // 探针:落p0->144ms willTransition->250ms settle->
+ // p1落页92ms后reveal)。落定抢在下一翻前,揭示在落点页完成。
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-   (int64_t)(0.12*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+   (int64_t)(0.03*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
   ReaderVC*st=ws;
   if(st&&st->_crossIdentityPending&&
      st->_crossIdentityGen==gen)
@@ -22243,21 +22838,40 @@ static NSString*ReaderRGBString(NSString*hex){
  });
 }
 - (void)finishCrossIdentitySettled:(NSString*)how{
+ [self probe138Event:@"CROSS-IDENTITY-SETTLE" detail:
+  [NSString stringWithFormat:
+   @"how=%@ index=%ld landed=%ld count=%ld measured=%d geo=%ld "
+   @"offset=%.1f,%.1f content=%.1fx%.1f boundary=%@",
+   how,(long)self.index,(long)[self landedPageIndex],
+   (long)_crossIdentityCount,_crossIdentityCountMeasured,
+   (long)[self geometryPageCount],
+   [self readerScrollView].contentOffset.x,
+   [self readerScrollView].contentOffset.y,
+   [self readerScrollView].contentSize.width,
+   [self readerScrollView].contentSize.height,
+   [self probe138BoundarySummary:self.index]]];
  _crossIdentityPending=NO;
  _crossIdentityState=[NSString stringWithFormat:
   @"settled-%@ ch=%ld count=%ld geo=%ld landed=%ld",
   how,(long)self.index,(long)_crossIdentityCount,
   (long)[self geometryPageCount],
   (long)[self landedPageIndex]];
- [self adoptChapterIdentity:self.index why:@"settled"];
- [self seedBoundaryPagesForCurrentChapter];
+ // 1.8.39 身份单一写入:load时已原子切,settled只读;
+ // 不再adopt/seed清仓重种,种子延后到揭示后
+ [self hideCurlPVCWhenSettled];
  [self logReaderState:@"poolCross-identity-settled" force:YES];
  // 1.6.8 跨章收尾复核输入:手势按加载态重收启用,防收尾
  // 后pan/tap无响应且无日志(外屏ch3落地后翻不动探针)。
  [self setReaderInputGesturesEnabled:YES];
  [self harvestCurlGestures];
- [self scheduleCurlCacheRefresh];
- [self maybePrefetchAdjacentChapters];
+ // 1.8.43 用户已启动下一翻时不在动画帧补池/预抓邻章:
+ // 抓图快照与curl动画抢主线程/GPU正是卡一下;揭示hide
+ // 收尾会统一schedule,动画落页后同一入口续补,不丢位。
+ if(![self readerFlipAnimating]){
+  [self reconcilePoolMissIfReady:@"identitySettled"]; // 1.8.44
+  [self scheduleCurlCacheRefresh];
+  [self maybePrefetchAdjacentChapters];
+ }
 }
 // offset贴落地前禁补抓:正文offset/contentW与抓图层文档
 // 都撑到落地页才settled。期间只贴偏移+种子回填(仓库图
@@ -22269,6 +22883,12 @@ static NSString*ReaderRGBString(NSString*hex){
   _crossIdentityState=@"cleared-chapterChanged";
   return;
  }
+ // 1.8.41 身份等待总上限6s(与揭示事务同一上限):超时按
+ // settled收尾进hide,hide按同一deadline立即揭示清pending,
+ // 不再wait-load/wait-offset无限循环卡住。
+ if(_crossIdentityStartAt>0&&
+    CACurrentMediaTime()-_crossIdentityStartAt>=6.0){
+  [self finishCrossIdentitySettled:@"timeout-6s"]; return; }
  if(_chapterLoading||
     (_isWeb&&_webView&&
      [[_webView valueForKey:@"loading"] boolValue])){
@@ -22387,14 +23007,16 @@ static NSString*ReaderRGBString(NSString*hex){
  if(self.index!=_poolCrossTargetChapter||_chapterLoading)return;
  // 1.1.4 收尾原子切身份+种子回填:页数认已知实测时
  // stored==count,尾页组直接回填窗口,不等补抓现抓。
- [self adoptChapterIdentity:self.index why:@"finish"];
- [self seedBoundaryPagesForCurrentChapter];
+ // 1.8.39 finish只读身份(load已切),不adopt不seed
  NSInteger landed=[self landedPageIndex];
  BOOL ready=[self twoColActive]
    ?[self spreadCompleteForRight:landed]
    :[self displayImageForRightPage:landed]!=nil;
  NSTimeInterval elapsed=CACurrentMediaTime()-_poolCrossStartAt;
- if(!ready){ // 0.3.4 等落点图就绪同图揭示,不设第二超时
+ if(!ready&&elapsed<6.0){ // 0.3.4 等落点图就绪同图揭示
+  // 1.8.41 等待受揭示事务总上限6s:超时继续收尾揭示活
+  // 正文,不再waitLandingImage无限重试卡住(poolCrossDir
+  // 挡hide/翻页)。
   _poolCrossState=[NSString stringWithFormat:
     @"waitLandingImage ch%ld/p%ld elapsed=%.2f",
     (long)self.index,(long)landed,elapsed];
@@ -22410,6 +23032,10 @@ static NSString*ReaderRGBString(NSString*hex){
   });
   return;
  }
+ if(!ready)
+  _poolCrossState=[NSString stringWithFormat:
+    @"waitLandingImage-timeout-6s ch%ld/p%ld elapsed=%.2f",
+    (long)self.index,(long)landed,elapsed];
  NSInteger dir=_poolCrossDir;
  // 0.3.6 揭示前持有叶同图确认:PVC显形置顶+持有叶图刷新
  // (取不到新图保留旧图),同图揭示不露正文章首,不加遮盖。
@@ -22558,6 +23184,10 @@ static NSString*ReaderRGBString(NSString*hex){
   _curlPages[@(idx)]=page;
  }
  page.view.backgroundColor=self.view.backgroundColor;
+ // 1.8.49 页表只按页号键、切章不清:实例残留旧章图时
+ // 改身份前先记旧章,新图缺失绝不带旧章图冒充本章页
+ // (闪页面不一致),清图露主题底等补抓。
+ NSInteger prevChapter=page.poolChapter;
  page.poolChapter=self.index; page.poolPage=idx; page.poolSeq=idx;
  if([self curlSpineMidActive]){
   // 0.2.93 对齐认池相位不认落地距离,切章瞬不翻转
@@ -22567,8 +23197,15 @@ static NSString*ReaderRGBString(NSString*hex){
  }
  UIImage*img=[self displayImageForRightPage:idx]; // 0.2.39 拼图
  if(img)[self attachImage:img toLeaf:page source:@"curlPage"];
- else if(page.pageImage&&![self leafImageSizeOK:page.pageImage])
+ else if(page.pageImage&&(prevChapter>=0&&
+    prevChapter!=self.index||![self leafImageSizeOK:page.pageImage])){
+  [self probe138Event:@"LEAF-IMAGE-CHANGE" detail:
+   [NSString stringWithFormat:
+    @"staleClear leaf=ch%ld/p%ld prevChapter=%ld hash=%@",
+    (long)self.index,(long)idx,(long)prevChapter,
+    [self probeImageHash:page.pageImage]]];
   [self attachImage:nil toLeaf:page source:@"curlPage-clearStale"];
+ }
  [self pinSingleLeafGeometry:page]; // 1.7.92
  return page;
 }
@@ -22596,16 +23233,27 @@ static NSString*ReaderRGBString(NSString*hex){
  ReaderCurlPageVC*page=_curlBackPages[@(idx)];
  if(!page){
   page=[ReaderCurlPageVC new];
-  page.pageIndex=idx;
-  page.isBack=YES;
-  page.poolChapter=self.index; page.poolPage=idx; page.poolSeq=idx;
   if(!_curlBackPages)_curlBackPages=[NSMutableDictionary dictionary];
   _curlBackPages[@(idx)]=page;
  }
+ // 1.8.46 背面叶复用每回更新身份:旧版只创建时写
+ // poolChapter,跨章复用残留旧章身份,供叶坐标与图错配。
+ page.pageIndex=idx; page.isBack=YES;
+ page.poolChapter=self.index; page.poolPage=idx; page.poolSeq=idx;
  page.backBackgroundColor=self.view.backgroundColor; // 0.2.89 主题底衬透印
  page.backFadeAlpha=[self curlBackFadeAlpha];
  page.backOverlayColor=[self curlBackOverlayColor]; // 0.2.89
  UIImage*img=idx>=0?[self displayImageForRightPage:idx]:nil;
+ if(idx<0&&self.index>0){
+  // 1.8.46 章首背面叶=上章尾页背面,认真实坐标+尾图,
+  // 不再-1占位空白/残留图被系统当一页消费跳过真尾。
+  NSInteger pcnt=[self poolPageCountForChapter:self.index-1];
+  if(pcnt>0){
+   page.poolChapter=self.index-1; page.poolPage=pcnt-1;
+   page.poolSeq=-1; page.pageIndex=-1;
+   img=[self poolImageForChapter:self.index-1 page:pcnt-1];
+  }
+ }
  [self attachImage:img toLeaf:page source:@"curlBack"];
  [self pinSingleLeafGeometry:page]; // 1.7.92 背面叶同对账
  return page;
@@ -22689,6 +23337,13 @@ static NSString*ReaderRGBString(NSString*hex){
  // 旧叶序与数据源步长2不一致,拖动问页拿到重复VC闪退
  NSInteger back=[self twoColActive]?
    [self spreadPrevRight:idx]:idx-1;
+ if(![self twoColActive]&&idx==0&&self.index>0){
+  NSInteger pcnt=[self poolPageCountForChapter:self.index-1];
+  ReaderCurlPageVC*tailBack=pcnt>0?
+   [self poolLeafVCForChapter:self.index-1 page:pcnt-1
+     align:0 back:YES]:nil;
+  if(tailBack)return @[[self curlPageVCForIndex:idx],tailBack];
+ }
  return @[[self curlPageVCForIndex:idx],
           [self curlBackPageVCForIndex:back]];
 }
@@ -22924,18 +23579,27 @@ static NSString*ReaderRGBString(NSString*hex){
   if(wasTransitioning&&!_curlProgrammatic){
    NSInteger token=++_curlWatchdogGen;
    __weak typeof(self)ws=self;
+   // 1.8.46 看门狗1.6s:卷页动画pan-end到didFinish实测
+   // 约0.81-0.85s,旧0.8s与动画赛跑抢先藏PVC复位旧页
+   // =闪一下退回一页(1.8.46日志43.079 watchdog后
+   // didFinish-cancel)。到点持有叶已是邻章=动画已落点
+   // 只丢didFinish,按跨章收尾不退回;持有叶=落地页只
+   // 清标志不换叶;永不藏PVC。
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-     (int64_t)(0.8*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+     (int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
     ReaderVC*st=ws;
     if(!st||token!=st->_curlWatchdogGen)return;
     if(st->_curlTransitioning&&!st->_curlProgrammatic){
-     // 1.6.13 看门狗在pan结束时排的,到点仍transitioning=
-     // didFinish丢失,不再被panActive挡(旧版双标志互锁)。
      st->_curlTransitioning=NO; st->_pageAnimating=NO;
      st->_curlPanActive=NO;
      [st logReaderState:@"curlWatchdog-staleTransition" force:YES];
-     if(st->_curlPVC)st->_curlPVC.view.hidden=YES;
-     [st resetCurlToCurrentPage];
+     ReaderCurlPageVC*held=[st curlFrontPageFromArray:
+       st->_curlPVC.viewControllers];
+     if(held&&held.poolChapter>=0&&
+        held.poolChapter!=st.index&&!st->_poolCrossDir){
+      st->_curlCurrentPage=held;
+      [st startPoolCrossDir:held.poolChapter>st.index?1:-1];
+     }else [st resetCurlToCurrentPage];
     }
    });
   }
@@ -23045,9 +23709,51 @@ static NSString*ReaderRGBString(NSString*hex){
  }
  return NO;
 }
-- (void)resetCurlToCurrentPage{
+- (void)resetCurlToCurrentPage{ [self resetCurlToCurrentPageForce:NO]; }
+- (void)resetCurlToCurrentPageForce:(BOOL)force{
  if(!_curlPVC||_curlTransitioning||_curlPanActive||
     _poolCrossDir)return; // 0.2.92 池跨章中不复位持有叶
+ // 1.8.46 落点后不重设持有叶:持有正面叶已是落地章/页时
+ // setVC同页会让系统短暂露背面/上一页=闪一下退回一页
+ // (1.8.46探针setVC同页idx=landed多次+看门狗藏PVC复位)。
+ // 显示叶单一真相:已对只对账几何不换叶;POOL-MISS清nil
+ // 缓存重问邻叶是唯一强制重设入口(force=YES)。
+ {
+  ReaderCurlPageVC*held=[self curlFrontPageFromArray:
+    _curlPVC.viewControllers];
+  NSInteger landed0=[self landedPageIndex];
+  BOOL heldOK=held&&held.poolChapter==self.index&&
+    held.poolPage==landed0;
+  [self probe138Event:@"HOLD-RESET" detail:
+   [NSString stringWithFormat:
+    @"force=%d held=ch%ld/p%ld landed=ch%ld/p%ld skip=%d",
+    force,held?(long)held.poolChapter:-99,
+    held?(long)held.poolPage:-99,(long)self.index,
+    (long)landed0,heldOK&&!force]];
+  // 1.8.49 持有叶已是落地页相邻页且转场刚开始(<1.2s):
+  // 动画在途(深度/标志被重叠回调扰动时兜底),不退回重设。
+  BOOL heldAdjacent=held&&held.poolChapter>=0&&
+   llabs([self poolSeqForChapter:held.poolChapter page:held.poolPage]-
+         [self poolSeqForChapter:self.index page:landed0])==1;
+  BOOL recentTrans=_curlTransitionStart>0&&
+   CACurrentMediaTime()-_curlTransitionStart<1.2;
+  if(!force&&heldAdjacent&&recentTrans&&!heldOK){
+   [self probe138Event:@"HOLD-RESET" detail:
+    [NSString stringWithFormat:
+     @"skipAdjacent held=ch%ld/p%ld landed=ch%ld/p%ld depth=%ld",
+     (long)held.poolChapter,(long)held.poolPage,
+     (long)self.index,(long)landed0,(long)_curlTransitionDepth]];
+   return;
+  }
+  if(heldOK&&!force){
+   _curlPVC.view.frame=self.view.bounds;
+   [self pinSingleLeafGeometry:held];
+   if([self curlModeActive]&&![self settingsPreviewPending]){
+    _curlPVC.view.hidden=NO; _curlPVC.view.alpha=1; }
+   [self harvestCurlGestures];
+   return;
+  }
+ }
  // 1.5.25 设置预览池未齐不复位显旧叶(setVC居中书脊会
  // 强制显形);新跨齐后refreshSpreadView同帧换系统叶。
  if([self settingsPreviewPending]&&[self twoColActive]&&
@@ -23057,10 +23763,12 @@ static NSString*ReaderRGBString(NSString*hex){
  NSInteger idx=[self landedPageIndex]; // PVC对齐落地页,不现算偏移
  [self updateReaderTitleLabel];
  _curlCurrentPage=[self curlPageVCForIndex:idx];
- if(!_curlSpineMid)_curlPVC.view.hidden=YES;
  [self curlSetControllersForIndex:idx
    direction:UIPageViewControllerNavigationDirectionForward
    animated:NO completion:nil];
+ if([self curlModeActive]&&![self settingsPreviewPending]){
+  _curlPVC.view.hidden=NO; _curlPVC.view.alpha=1; // 1.8.43叶常显
+ }
  [self harvestCurlGestures];
 }
 - (void)syncCurlMode{
@@ -23132,7 +23840,43 @@ static NSString*ReaderRGBString(NSString*hex){
  _curlPVC.view.frame=self.view.bounds;
  _curlPVC.view.backgroundColor=[UIColor clearColor]; // 0.2.87 无backdrop染色
  [self harvestCurlGestures]; // 0.1.154：每次同步都收手势并按加载态启用
+ [self startFrameLeafProbe]; // 1.8.49
  [self scheduleCurlCacheRefresh];
+}
+// 1.8.49 帧级持有叶探针:每帧比对持有叶坐标+图指针,
+ // 只在变化时记FRAME-LEAF(坐标+图hash+转场标志+落地页),
+ // 闪帧是哪页图直接对时序。探针关时不建link零开销。
+- (void)frameLeafTick:(CADisplayLink*)link{
+ if(!YUEDU_DEBUG_PROBE||!_curlPVC)return;
+ NSMutableString*sig=[NSMutableString string];
+ for(UIViewController*vc in _curlPVC.viewControllers?:@[]){
+  if(![vc isKindOfClass:ReaderCurlPageVC.class])continue;
+  ReaderCurlPageVC*lf=(ReaderCurlPageVC*)vc;
+  [sig appendFormat:@"ch%ld/p%ld%@:%p;",
+   (long)lf.poolChapter,(long)lf.poolPage,
+   lf.isBack?@"B":@"F",lf.pageImage];
+ }
+ if([sig isEqualToString:_frameLeafSig?:@""])return;
+ _frameLeafSig=[sig copy];
+ NSMutableString*detail=[NSMutableString stringWithFormat:
+  @"held=[%@] landed=ch%ld/p%ld trans=%d depth=%ld pan=%d prog=%d hidden=%d",
+  sig,(long)self.index,(long)[self landedPageIndex],
+  _curlTransitioning,(long)_curlTransitionDepth,
+  _curlPanActive,_curlProgrammatic,_curlPVC.view.hidden];
+ for(UIViewController*vc in _curlPVC.viewControllers?:@[]){
+  if(![vc isKindOfClass:ReaderCurlPageVC.class])continue;
+  ReaderCurlPageVC*lf=(ReaderCurlPageVC*)vc;
+  [detail appendFormat:@" hash%@=%@",
+   lf.isBack?@"B":@"F",[self probeImageHash:lf.pageImage]];
+ }
+ [self probe138Event:@"FRAME-LEAF" detail:detail];
+}
+- (void)startFrameLeafProbe{
+ if(!YUEDU_DEBUG_PROBE||_frameLeafLink||!_curlPVC)return;
+ _frameLeafLink=[CADisplayLink displayLinkWithTarget:self
+  selector:@selector(frameLeafTick:)];
+ [_frameLeafLink addToRunLoop:NSRunLoop.mainRunLoop
+  forMode:NSRunLoopCommonModes];
 }
 - (void)teardownCurlPVC{
  if(!_curlPVC)return;
@@ -23148,6 +23892,8 @@ static NSString*ReaderRGBString(NSString*hex){
  _curlPVC=nil; _curlCurrentPage=nil; _curlSpineMid=NO;
  [_curlPages removeAllObjects]; [_curlBackPages removeAllObjects];
  _curlTransitioning=NO; _curlProgrammatic=NO; _curlPanActive=NO;
+ _curlTransitionDepth=0;
+ [_frameLeafLink invalidate]; _frameLeafLink=nil; _frameLeafSig=nil;
 }
 - (void)curlInvalidateForRender{
  // 1.1.6 不切换重绘不清池:同章同正文同排版身份的
@@ -23619,15 +24365,34 @@ static NSString*ReaderRGBString(NSString*hex){
    if(!_curlTransitioning&&!_curlPanActive&&!_curlProgrammatic&&
       !_sizeTransitioning)
     [self refreshSpreadView];
-   if(idx>=[self curlPageCount]-1)
-    [self storeTailImage:img chapter:self.index
-      count:[self curlPageCount] body:_body title:self.titleText];
-   // 0.2.21 边界页抓到即入仓库，跨章来回切回填不重抓
-   { NSInteger cnt=[self curlPageCount];
-     if(cnt>0&&(idx<4||idx>=cnt-3)) // 1.2.2 边界仓首4尾3
-      [self stashBoundaryImage:img chapter:self.index page:idx
-        count:cnt hash:ReaderRenderHash(_body?:@"")
-        title:self.titleText]; }
+   // 1.8.49 抓图收尾让动画:转场中抓完只入主池,尾仓/
+   // 边界仓入仓(探针拼串+diff+blank)延后到动画外统一跑,
+   // 身份按抓图时章/页/body/title快照,传送带顺序不变。
+   { NSInteger capCh=self.index; NSInteger cnt=[self curlPageCount];
+     NSString*capBody=_body; NSString*capTitle=self.titleText;
+     UIImage*capImg=img; NSInteger capIdx=idx;
+     void(^stashNow)(void)=^{
+      if(capIdx>=cnt-1)
+       [self storeTailImage:capImg chapter:capCh
+         count:cnt body:capBody title:capTitle];
+      if(cnt>0&&(capIdx<4||capIdx>=cnt-3))
+       [self stashBoundaryImage:capImg chapter:capCh page:capIdx
+         count:cnt hash:ReaderRenderHash(capBody?:@"")
+         title:capTitle];
+     };
+     if([self readerFlipAnimating]){
+      __weak typeof(self)ws2=self;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.95*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+       ReaderVC*s2=ws2; if(!s2)return;
+       if([s2 readerFlipAnimating]){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+          (int64_t)(0.95*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+         if(ws2)stashNow(); });
+       }else stashNow();
+      });
+     }else stashNow();
+   }
    [self pruneCurlCacheWindow]; // 0.2.15 存入即同步清理窗口外
    }
   }
@@ -23830,8 +24595,12 @@ static NSString*ReaderRGBString(NSString*hex){
  }
  if((_sizeTransitioning&&!foldPrepareReady)||_bgSizeHold||
     (_pageAnimating&&!flipForwardNeed)||
+    _curlTransitioning||_curlPanActive||
     _nextHeadBusy||_prevTailBusy||
     _curlCapturing){ // 0.2.67 瞬变尺寸不抓/不删,稳定后重试
+  // 1.8.43 用户卷页动画/手势帧不起抓图队列(旧只挡
+  // _pageAnimating,手势curl不挡,快照与动画同帧卡一下);
+  // 程序化前向必需页flipForwardNeed口径不变,落页后重试续补。
   if(!_curlRefreshRetryPending){
    _curlRefreshRetryPending=YES;
    __weak typeof(self)wsRetry=self;
@@ -23946,6 +24715,7 @@ static NSString*ReaderRGBString(NSString*hex){
  if(!_curlPVC||_curlTransitioning||_curlPanActive||
     _curlProgrammatic||_pageAnimating||_poolCrossDir||
     _chapterCrossing)return; // 1.6.2 切章动画/收尾期不对齐复位
+ [self reconcilePoolMissIfReady:@"alignIdle"]; // 1.8.44 池齐清nil缓存
  ReaderCurlPageVC*held=
    [self curlFrontPageFromArray:_curlPVC.viewControllers];
  // 1.7.90 后台切回竖屏首翻跨章小屏:后台假尺寸678x466
@@ -24384,7 +25154,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
 - (UIViewController*)curlBeforeVC:(UIPageViewController*)pvc
   vc:(UIViewController*)vc{
  ReaderCurlPageVC*page=(ReaderCurlPageVC*)vc;
- if(!_loadingView.hidden)return nil;
+ if(!_loadingView.hidden){ [self notePoolMissDir:-1 chapter:self.index page:[self landedPageIndex] reason:@"loading"]; return nil; }
  NSInteger ch=page.poolChapter>=0?page.poolChapter:self.index;
  NSInteger pg=page.poolChapter>=0?page.poolPage:page.pageIndex;
  if(_curlSpineMid){ // 0.2.92 池序单页步长1,章界相邻页同路
@@ -24392,8 +25162,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   NSInteger tch=0,tpg=0;
   if(![self poolBeforeChapter:ch page:pg
       outChapter:&tch outPage:&tpg]){
+   [self notePoolMissDir:-1 chapter:ch page:pg-1 reason:@"noCoord"];
    [self maybePrefetchAdjacentChapters]; return nil; }
   if(![self poolImageForChapter:tch page:tpg]){
+   [self notePoolMissDir:-1 chapter:tch page:tpg reason:@"missingImage"];
    [self scheduleCurlCacheRefresh];
    [self maybePrefetchAdjacentChapters]; return nil; }
   // 从当前跨左页回翻:新跨两页(-2/-3)都齐才开动画,不半跨
@@ -24406,6 +25178,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
      _captureDeferUntil=0;
      _captureDeferState=@"defer-cleared-headUrgent";
      _prevTailRetryAt=0; [self maybePreCapturePrevChapterTail]; }
+    [self notePoolMissDir:-1 chapter:lch page:lpg reason:@"spreadPairMissing"];
     [self scheduleCurlCacheRefresh];
     [self maybePrefetchAdjacentChapters]; return nil; }
   }
@@ -24417,8 +25190,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  NSInteger tch=0,tpg=0;
  if(![self poolBeforeChapter:ch page:pg
      outChapter:&tch outPage:&tpg]){
+  [self notePoolMissDir:-1 chapter:ch page:pg-1 reason:@"noCoord"];
   [self maybePrefetchAdjacentChapters]; return nil; }
  if(![self poolImageForChapter:tch page:tpg]){
+  [self notePoolMissDir:-1 chapter:tch page:tpg reason:@"missingImage"];
   [self scheduleCurlCacheRefresh];
   [self maybePrefetchAdjacentChapters]; return nil; }
  // PVC已持有该背面时直接给正面,防系统判重复VC
@@ -24433,7 +25208,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
 - (UIViewController*)curlAfterVC:(UIPageViewController*)pvc
   vc:(UIViewController*)vc{
  ReaderCurlPageVC*page=(ReaderCurlPageVC*)vc;
- if(!_loadingView.hidden)return nil;
+ if(!_loadingView.hidden){ [self notePoolMissDir:1 chapter:self.index page:[self landedPageIndex] reason:@"loading"]; return nil; }
  NSInteger ch=page.poolChapter>=0?page.poolChapter:self.index;
  NSInteger pg=page.poolChapter>=0?page.poolPage:page.pageIndex;
  if(_curlSpineMid){ // 0.2.92 同上
@@ -24441,8 +25216,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   NSInteger tch=0,tpg=0;
   if(![self poolAfterChapter:ch page:pg
       outChapter:&tch outPage:&tpg]){
+   [self notePoolMissDir:1 chapter:ch page:pg+1 reason:@"noCoord"];
    [self maybePrefetchAdjacentChapters]; return nil; }
   if(![self poolImageForChapter:tch page:tpg]){
+   [self notePoolMissDir:1 chapter:tch page:tpg reason:@"missingImage"];
    [self scheduleCurlCacheRefresh];
    [self maybePrefetchAdjacentChapters]; return nil; }
   // 从当前跨右页前翻:新跨两页(+1/+2)都齐才开动画
@@ -24457,6 +25234,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
      _captureDeferUntil=0;
      _captureDeferState=@"defer-cleared-tailUrgent";
      _nextHeadRetryAt=0; [self maybePreCaptureNextChapterHead]; }
+    [self notePoolMissDir:1 chapter:rch page:rpg reason:@"spreadPairMissing"];
     [self scheduleCurlCacheRefresh];
     [self maybePrefetchAdjacentChapters]; return nil; }
   }
@@ -24467,8 +25245,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   NSInteger tch=0,tpg=0;
   if(![self poolAfterChapter:ch page:pg
       outChapter:&tch outPage:&tpg]){
+   [self notePoolMissDir:1 chapter:ch page:pg+1 reason:@"noCoord"];
    [self maybePrefetchAdjacentChapters]; return nil; }
   if(![self poolImageForChapter:tch page:tpg]){
+   [self notePoolMissDir:1 chapter:tch page:tpg reason:@"missingImage"];
    [self scheduleCurlCacheRefresh];
    [self maybePrefetchAdjacentChapters]; return nil; }
   return [self poolLeafVCForChapter:tch page:tpg align:0 back:NO];
@@ -24498,6 +25278,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
      !_curlProgrammatic&&!_poolCrossDir)
    [self scheduleCurlCacheRefresh]; // 1.6.2 同poolImage,动画期不调度
  }
+ [self notePoolMissDir:1 chapter:ch page:pg reason:@"backLeafMissing"];
  return nil;
 }
 // 0.2.40 数据源防重复VC:PVC已持有同一实例再返回会被系统
@@ -24536,6 +25317,19 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  if(_sizeTransitioning)return nil; // 0.2.52 转场中不答页
  UIViewController*r=[self dedupePVCResult:
   [self curlBeforeVC:pvc vc:vc] pvc:pvc];
+ if([vc isKindOfClass:ReaderCurlPageVC.class]&&
+    [r isKindOfClass:ReaderCurlPageVC.class]){
+  ReaderCurlPageVC*from=(ReaderCurlPageVC*)vc;
+  ReaderCurlPageVC*to=(ReaderCurlPageVC*)r;
+  if(from.poolChapter!=to.poolChapter)
+   [self probe138Event:@"LEAF-SUPPLY" detail:
+    [NSString stringWithFormat:
+     @"dir=-1 from=ch%ld/p%ld%@ to=ch%ld/p%ld%@ seq=%ld hash=%@",
+     (long)from.poolChapter,(long)from.poolPage,
+     from.isBack?@"B":@"F",(long)to.poolChapter,
+     (long)to.poolPage,to.isBack?@"B":@"F",
+     (long)to.poolSeq,[self probeImageHash:to.pageImage]]];
+ }
  [self logReaderState:[NSString stringWithFormat:
   @"dsBefore from=%ld%@ ret=%@",(long)
   ([vc isKindOfClass:ReaderCurlPageVC.class]?
@@ -24555,6 +25349,19 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  if(_sizeTransitioning)return nil; // 0.2.52 转场中不答页
  UIViewController*r=[self dedupePVCResult:
   [self curlAfterVC:pvc vc:vc] pvc:pvc];
+ if([vc isKindOfClass:ReaderCurlPageVC.class]&&
+    [r isKindOfClass:ReaderCurlPageVC.class]){
+  ReaderCurlPageVC*from=(ReaderCurlPageVC*)vc;
+  ReaderCurlPageVC*to=(ReaderCurlPageVC*)r;
+  if(from.poolChapter!=to.poolChapter)
+   [self probe138Event:@"LEAF-SUPPLY" detail:
+    [NSString stringWithFormat:
+     @"dir=1 from=ch%ld/p%ld%@ to=ch%ld/p%ld%@ seq=%ld hash=%@",
+     (long)from.poolChapter,(long)from.poolPage,
+     from.isBack?@"B":@"F",(long)to.poolChapter,
+     (long)to.poolPage,to.isBack?@"B":@"F",
+     (long)to.poolSeq,[self probeImageHash:to.pageImage]]];
+ }
  [self logReaderState:[NSString stringWithFormat:
   @"dsAfter from=%ld%@ ret=%@",(long)
   ([vc isKindOfClass:ReaderCurlPageVC.class]?
@@ -24661,7 +25468,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  ReaderCurlPageVC*page=[self curlFrontPageFromArray:pending];
  double wtProbe=CACurrentMediaTime();
  if(page&&page.pageIndex>=0)_curlPendingIndex=page.pageIndex;
- _curlTransitioning=YES; _curlTransitionStart=CACurrentMediaTime();
+ _curlTransitionDepth++; _curlTransitioning=YES; _curlTransitionStart=CACurrentMediaTime();
  // 1.6.35 翻页开始即清标记并作废在途JS,标记不盖在
  // 卷页上残留;落页commit/取消didFinish再重画。
  _listenMarkGen++; [self clearListenMark];
@@ -24714,10 +25521,16 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   didFinishAnimating:(BOOL)finished
   previousViewControllers:(NSArray<UIViewController*>*)previous
   transitionCompleted:(BOOL)completed{
- if(_sizeTransitioning){ _curlTransitioning=NO;
+ if(_sizeTransitioning){ _curlTransitionDepth=0; _curlTransitioning=NO;
   _curlPanActive=NO;
   return; } // 转场中不落页对齐
- _curlTransitioning=NO; _curlPanActive=NO; _curlCaptureRestore=NO;
+ // 1.8.49 重叠转场:快速连翻willTransition两次、didFinish
+ // 先到者旧版清单BOOL,resetCurl误判动画结束把持有叶退回
+ // 落地页=闪一下退回一页(1.8.48探针HOLD-RESET held=p3
+ // landed=p2)。深度计数,归零才算动画结束。
+ if(_curlTransitionDepth>0)_curlTransitionDepth--;
+ _curlTransitioning=_curlTransitionDepth>0;
+ _curlPanActive=NO; _curlCaptureRestore=NO;
  if(_curlProgrammatic)return; // 程序化卷页由 completion 收尾
  if(!completed){
   // 0.2.92 章界拖动取消:持有叶可能含相邻叶哨兵,复位本章跨
@@ -24817,6 +25630,14 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  [self harvestCurlGestures]; // 1.3 落地后复核启用系统手势
  if(completed)[self deferFarCapture:1.2 why:@"landing"]; // 1.2.15
  [self hideCurlPVCWhenSettled];
+ // 1.8.49 ANIM-WORK:本次动画窗内日志行/探针事件/入仓
+ // 调用计数,落页汇总后清零,下版探针直接对卡帧。
+ [self probe138Event:@"ANIM-WORK" detail:
+  [NSString stringWithFormat:
+   @"completed=%d logLines=%ld probeEvents=%ld stashCalls=%ld landed=ch%ld/p%ld",
+   completed,gAnimLogLines,gAnimProbeEvents,gAnimStashCalls,
+   (long)self.index,(long)landed]];
+ gAnimLogLines=0; gAnimProbeEvents=0; gAnimStashCalls=0;
  [self logReaderState:completed?@"didFinish-land":
   @"didFinish-cancel" force:YES];
 }
@@ -25988,9 +26809,15 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  if(_curlPVC){
   if(!_curlGestures.count)[self harvestCurlGestures];
   [self readerSetFrameNoMorph:_curlPVC.view frame:CGRectMake(xOff,0,w,h)]; // 1.8.4
-  // 0.2.83 右安全区抵消随尺寸更新,动画叶恒全宽到左缘
-  _curlPVC.additionalSafeAreaInsets=UIEdgeInsetsMake(0,0,0,
-    -MAX(0,self.view.safeAreaInsets.right));
+  // 1.8.41 阅读页全屏定版:PVC叶几何真相恒全屏bounds,
+  // top/bottom/right全抵消;chrome/nav/tabbar显隐带来的
+  // safe top=86等是污染输入,切断它不适配它。旧版只抵消
+  // right(0.2.83),系统叶被上下safe挤压,叶图几何与全屏
+  // 活正文不一致=揭示跳页。
+  UIEdgeInsets vsafe=self.view.safeAreaInsets;
+  _curlPVC.additionalSafeAreaInsets=UIEdgeInsetsMake(
+    -MAX(0,vsafe.top),0,-MAX(0,vsafe.bottom),
+    -MAX(0,vsafe.right));
   if(!_sizeTransitioning&&
      !CGSizeEqualToSize(_curlBounds,self.view.bounds.size)){
    _curlBounds=self.view.bounds.size;
@@ -26731,8 +27558,18 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  // 悬浮按钮/标题胶囊/阅读竖条的 frame 与中心，核对右栏对齐。
  UIEdgeInsets safe=self.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读页坐标探针 1.8.19 【%@】\n",ProbeScreenForm(self)];
+ [out appendFormat:@"阅读页坐标探针 1.8.49 【%@】\n",ProbeScreenForm(self)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(self)];
+ [out appendFormat:@"probe138Context=%@\n",[self probe138Context]];
+ [out appendFormat:@"probe138TabBar=%@\n",[self probe138TabBarState]];
+ [out appendFormat:@"probe138PrevBoundary=%@\n",
+  [self probe138BoundarySummary:self.index-1]];
+ [out appendFormat:@"probe138CurBoundary=%@\n",
+  [self probe138BoundarySummary:self.index]];
+ [out appendFormat:@"probe138PrevTail state=%@ ch=%ld count=%ld need=%ld busy=%d gen=%ld sig=%@\n",
+  _prevTailState?:@"-", (long)_prevTailChapter,
+  (long)_prevTailCount,(long)_prevTailNeed,_prevTailBusy,
+  (long)_prevTailGen,_prevTailSig?:@"-"];
  [out appendFormat:@"window bounds=%@\n",
    NSStringFromCGRect(self.view.window.bounds)];
  [out appendFormat:@"view bounds=%@\n",NSStringFromCGRect(self.view.bounds)];
@@ -27227,7 +28064,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
    sideCX-[self measuredNavButtonCenterX]];
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-reader-probe-1.6-%@.txt",ProbeScreenSlug(self)]];
+   [NSString stringWithFormat:@"liuyue-reader-probe-1.8.49-%@.txt",ProbeScreenSlug(self)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -27263,17 +28100,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
 // 影响整页图，不计入）。正文身份另存 hash，加载后核对，
 // 正文变了（后台刷新）就弃缓存图改抓新图。
 - (NSString*)tailSigForTitle:(NSString*)title{
- NSDictionary*st=ReaderSettings();
- // 1.1.2 同nextHeadSig:尺寸/双页换池形态,外屏<->双页共用
- return [NSString stringWithFormat:
-  @"%ld|%.1f|%.2f|%.0f|%.0f|%@|%d|%d|%ld|%@|%@",
-  (long)[st[@"theme"] integerValue],
-  [st[@"fontSize"] doubleValue],[st[@"lineHeight"] doubleValue],
-  [st[@"paraSpacing"] doubleValue],[st[@"margin"] doubleValue],
-  [self currentPageForm],BubbleEnabled(self.source),
-  [st[@"nativeDisplay"] boolValue],
-  (long)[self effectivePageMode], // 1.1.6 与首页签名同口径
-  title?:@"",[self pageGeometrySigNow]]; // 1.2.9 同几何口径
+ // 1.8.49 合并:尾页签名=排版签名(nextHeadSig唯一真相)+章名,
+ // 删与nextHeadSig重复的字段拼装与整字典拷贝。
+ return [NSString stringWithFormat:@"%@|%@",
+  [self nextHeadSigNow],title?:@""];
 }
 - (void)storeTailImage:(UIImage*)img chapter:(NSInteger)idx
   count:(NSInteger)count body:(NSString*)body title:(NSString*)title{
@@ -27283,6 +28113,26 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
 - (void)storeTailImage:(UIImage*)img chapter:(NSInteger)idx
   count:(NSInteger)count countMeasured:(BOOL)countMeasured
   body:(NSString*)body title:(NSString*)title{
+ // 1.8.49 入口去重:同尾图多入口(capture收尾/跨章交接/
+ // prevTail)反复store,仓内已有同页同hash且count已覆盖
+ // 直接跳过,不拼探针不算diff。实测升级仍走全程。
+ if(img&&idx>=0&&count>=1){
+  NSDictionary*old=_boundaryPageCache[@(idx)];
+  UIImage*oldImg=old[@"pages"][@(count-1)];
+  if(oldImg&&[old[@"count"] integerValue]>=count&&
+     (!countMeasured||[old[@"countMeasured"] boolValue])&&
+     (oldImg==img||[[self probeImageHash:oldImg]
+       isEqualToString:[self probeImageHash:img]]))
+   return;
+ }
+ [self probe138Event:@"TAIL-STORE-IN" detail:
+  [NSString stringWithFormat:
+   @"ch=%ld count=%ld countMeasured=%d img=%.1fx%.1f hash=%@ "
+   @"bodyLen=%lu title=%@ before=%@",
+   (long)idx,(long)count,countMeasured,img.size.width,
+   img.size.height,[self probeImageHash:img],
+   (unsigned long)body.length,title?:@"-",
+   [self probe138BoundarySummary:idx]]];
  // 1.2.3 尾页单槽并入边界仓库:只存一份,裁图一次同对象
  // 共用。旧版尾槽+边界尾3双存,双页时各自裁图两份位图。
  if([self settingsApplyPending]){
@@ -27311,6 +28161,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
    hash:body?ReaderRenderHash(body):nil title:title];
  _tailCacheState=[NSString stringWithFormat:@"stored ch=%ld pages=%ld",
    (long)idx,(long)count];
+ [self probe138Event:@"TAIL-STORE-OUT" detail:
+  [NSString stringWithFormat:@"ch=%ld count=%ld state=%@ after=%@",
+   (long)idx,(long)count,_tailCacheState,
+   [self probe138BoundarySummary:idx]]];
 }
 - (NSDictionary*)tailEntryForChapter:(NSInteger)idx{
  // 1.2.3 尾槽已并入边界:尾页=边界条目count-1页图
@@ -27341,6 +28195,36 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   page:(NSInteger)page count:(NSInteger)count
   countMeasured:(BOOL)countMeasured
   hash:(NSString*)hash title:(NSString*)title{
+ // 1.8.43 同图同页重复入仓直接跳过:seed/refresh每轮
+ // 把同一尾图反复stash,探针拼串+hash+相邻diff全在主
+ // 线程,动画帧反复出现(1.8.41探针同尾图stash十余次)。
+ // 图指针/页数口径全同=无状态变化,不记事件不重算。
+ gAnimStashCalls++; // 1.8.49 ANIM-WORK计数
+ if(img&&idx>=0&&page>=0){
+  NSDictionary*old=_boundaryPageCache[@(idx)];
+  UIImage*oldImg=old[@"pages"][@(page)];
+  // 1.8.49 同图去重放宽:旧版要求count全等,交接stash传
+  // 本章count与仓内下限不等就整套重跑(探针拼串+hash采样+
+  // 相邻diff),同章同页同hash入仓最高12次。非实测升级且
+  // 仓内count已覆盖新count时无状态变化,直接跳过;指针不同
+  // 但内容hash同(重抓同页)同样跳过,保仓内原图身份稳定。
+  BOOL countCovered=!count||[old[@"count"] integerValue]>=count;
+  BOOL measuredCovered=!countMeasured||
+   [old[@"countMeasured"] boolValue];
+  if(oldImg&&countCovered&&measuredCovered&&
+     (oldImg==img||[[self probeImageHash:oldImg]
+       isEqualToString:[self probeImageHash:img]]))
+   return;
+ }
+ [self probe138Event:@"BOUNDARY-STASH-IN" detail:
+  [NSString stringWithFormat:
+   @"ch=%ld page=%ld count=%ld countMeasured=%d img=%.1fx%.1f "
+   @"hash=%@ bodyHash=%@ title=%@ index=%ld transfer=%d/%ld before=%@",
+   (long)idx,(long)page,(long)count,countMeasured,
+   img.size.width,img.size.height,[self probeImageHash:img],
+   hash?:@"-",title?:@"-",(long)self.index,
+   _boundaryTransferStash,(long)_boundaryTransferDir,
+   [self probe138BoundarySummary:idx]]];
  if(!img||idx<0||page<0)return; // 0.2.39 同上
  // 1.2.3 边界只留上一章尾/下一章首:本章页已在主池,
  // 再入仓是整份重复(首4尾3约7张)。只有离章交接
@@ -27378,8 +28262,11 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  NSString*side=(idx==self.index-1||idx==self.index-2)?@"tail":
   (idx==self.index+1||idx==self.index+2)?@"head":
   (_boundaryTransferDir>0?@"tail":@"head");
+ // 1.8.49 side是与本章的关系(head/tail)不是页身份:跨章
+ // 关系翻转旧版整组清页,交接再整章重入仓(stashCalls
+ // 最高29/动画窗)。页按页号保留,只更新side并按新侧
+ // 规则修剪(下方prune);sig/hash变才清。
  if(!e||![e[@"sig"] isEqualToString:sig]||
-    (e[@"side"]&&![e[@"side"] isEqualToString:side])||
     (hash&&![e[@"hash"] isEqualToString:hash]))
   e=[NSMutableDictionary dictionary];
  NSMutableDictionary*pages=[e[@"pages"] mutableCopy]?:[NSMutableDictionary dictionary];
@@ -27412,6 +28299,10 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  }else if(count>effCount){
   effCount=count; effMeasured=NO;
  }
+ // 1.8.44 入仓页本身证明页数下限page+1:nextHead抓首4页
+ // 传count=0,条目count长期为0使poolPageCount/短章保留/
+ // 尾页推导全答空。count只作下限,实测与否认countMeasured。
+ if(!effMeasured&&page+1>effCount)effCount=page+1;
  // 1.2.3 按关系只留一侧:上一章只尾3,下一章只首4,
  // 本章交接只留交接侧。旧版每章首4+尾3、3章常驻
  // 约18张整页图,内存峰值主因。
@@ -27448,6 +28339,13 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
    @"stash ch=%ld page=%ld pages=%lu chapters=%lu",
    (long)idx,(long)page,(unsigned long)pages.count,
    (unsigned long)_boundaryPageCache.count];
+ [self probe138Event:@"BOUNDARY-STASH-OUT" detail:
+  [NSString stringWithFormat:
+   @"ch=%ld page=%ld inCount=%ld inMeasured=%d oldCount=%ld "
+   @"oldMeasured=%d effCount=%ld effMeasured=%d state=%@ after=%@",
+   (long)idx,(long)page,(long)count,countMeasured,
+   (long)oldCount,oldMeasured,(long)effCount,effMeasured,
+   _boundaryState,[self probe138BoundarySummary:idx]]];
 }
 - (NSDictionary*)boundaryEntryForChapter:(NSInteger)idx
   checkBody:(BOOL)checkBody{
@@ -27523,6 +28421,9 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  NSInteger seeded=0;
  for(NSNumber*k in e[@"pages"]){
   NSInteger pg=k.integerValue;
+  // 1.8.39 落点冻结:pending/揭示前不回填不换落点页图
+  if((_crossIdentityPending||_crossRevealPending)&&
+     pg==[self landedPageIndex])continue;
   // 1.2.2 下限期首4页恒可信回填:落点p0/p1的下一页/
   // 下一跨(p1/p2,p2/p3)就在种子里,不被下限count钳掉
   if(pg<0||(count>0&&pg>=count&&
@@ -27539,6 +28440,8 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   // 0.2.42 回填页可能是下一跨左页,右页pg+1的拼图
   // 也要刷新;旧版只刷pg,PVC正面留缺左页的旧拼图错位
   for(NSNumber*n in @[@(pg),@(pg+1)]){
+   if((_crossIdentityPending||_crossRevealPending)&&
+      n.integerValue==[self landedPageIndex])continue;
    UIImage*disp=[self displayImageForRightPage:n.integerValue];
    if(!disp)continue;
    ReaderCurlPageVC*p=_curlPages[n];
@@ -27556,8 +28459,8 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  }
  // 1.2.3 种子已回填主池,本章条目即重复常驻,收掉;
  // 身份pending/切章中暂留,settled回填后再收。
- if(!_crossIdentityPending&&!_chapterCrossing&&
-    _pendingLanding==0)
+ if(!_crossIdentityPending&&!_crossRevealPending&&
+    !_chapterCrossing&&_pendingLanding==0)
   [_boundaryPageCache removeObjectForKey:@(idx)];
  return seeded;
 }
@@ -28256,7 +29159,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
   [self commitLandedPage:land chapter:self.index
     clampToCount:!sysLeaf];
  }
- [self adoptChapterIdentity:self.index why:@"landing"];
+ // 1.8.39 landing只读身份(load已切);seed跳过落点页
  [self seedBoundaryPagesForCurrentChapter];
  [self scheduleCrossIdentitySettle];
  [self refreshSpreadView];
