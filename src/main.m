@@ -10,6 +10,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
 #import <PhotosUI/PhotosUI.h> // 1.7.11 主题背景图片选择(免相册权限)
+#import <CoreImage/CoreImage.h> // 1.8.50 主题背景图模糊
 #include <zlib.h>
 #include <bzlib.h> // 1.7.5 朗读引擎模型tar.bz2解压
 #include <string.h>
@@ -28,11 +29,16 @@
 
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.8.49 正式版:跨章转场深度计数,探针日志关
+#define YUEDU_DEBUG_PROBE 0 // 1.8.60 正式版探针关(代码保留)
 // 1.7.63 源 JS startBrowser(html) 自带播放页计数:播放页取流
 // 前后对比,源已弹解密页时不再叠 AVPlayer 播加密直链
 static volatile int gStartBrowserHTMLCount=0;
-static BOOL ExploreURLHasPage(NSString*url); // 1.7.38 搜索翻页共用,定义在发现页段
+static BOOL ExploreURLHasPage(NSString*url);
+static void AppThemeApplyCardCell(UITableViewCell*c,UITableView*t); // 1.8.50
+static void AppThemeSetTableMode(UITableView*t,NSInteger mode); // 1.8.58
+static void AppThemeApplyGlassToView(UIView*v,CGFloat radius); // 1.8.58
+static void AppThemeApplyGlassToButton(UIButton*b,CGFloat radius,BOOL blue); // 1.8.58
+static void AppThemeReconcileAll(void); // 1.8.58
 
 // ---------- 0.2.48 崩溃日志(面包屑) ----------
 // 双页偶发闪退时探针导不出来,只能靠持续落盘:翻页/落页/
@@ -240,7 +246,7 @@ static void CrashLogInstall(void){
      CrashLogMemMB(),gLastReaderState?:@"(none)"]);
    }];
   CrashLogWrite([NSString stringWithFormat:
-   @"session-start version=1.8.49 build=699 ios=%@ prevCrash=%d state=foreground",
+   @"session-start version=1.8.60 build=710 ios=%@ prevCrash=%d state=foreground",
    UIDevice.currentDevice.systemVersion,gPrevCrashDetected]);
  }@catch(NSException*e){}
 }
@@ -4170,7 +4176,7 @@ static NSString *LYPackagesScript(void){
    // 本地源文件后删除旧存储;书架/进度/登录凭证都按
    // bookSourceUrl/sourceName 关联,不动,迁移后原样命中。
    // 登录同步链路保留:同步到的 private_source 改走
-   // importLocalSources 写本地源(见 AccountApplySync)。
+   // importLocalSources 写本地源。
    NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
    id lj=JSONParse([NSString stringWithContentsOfFile:LocalSourcesPath()
      encoding:NSUTF8StringEncoding error:nil]);
@@ -6392,6 +6398,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
 - (instancetype)init{ self=[super init]; if(self)self.hidesBottomBarWhenPushed=YES; return self; }
 - (void)viewDidLoad{
  [super viewDidLoad];
+ AppThemeSetTableMode(self.tableView,3); // 1.8.58 阅读目录保持原样
  self.filtered=ChapterSearchMatches(self.chapters,@"");
  // 1.7.76 章节快速搜索:本地在线共用
  // 1.7.78 搜索框悬浮:旧版 tableHeader 随列表滚走,长目录
@@ -6583,6 +6590,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
   c.detailTextLabel.text=@"换个章号或章名试试";
   c.accessoryType=UITableViewCellAccessoryNone;
   c.selectionStyle=UITableViewCellSelectionStyleNone;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  c.selectionStyle=UITableViewCellSelectionStyleDefault;
@@ -6595,7 +6603,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
   NSInteger ti=[ReaderSettings()[@"theme"] integerValue];
   UIColor*fg=HexColor(th[@"fg"][ti]);
   BOOL cur=(idx==self.progressIndex);
-  c.backgroundColor=cur?[fg colorWithAlphaComponent:0.10]:UIColor.clearColor;
+  c.backgroundColor=cur?[fg colorWithAlphaComponent:0.16]:UIColor.clearColor;
   c.contentView.backgroundColor=UIColor.clearColor;
   c.textLabel.textColor=fg;
   c.textLabel.font=[UIFont systemFontOfSize:17
@@ -6615,6 +6623,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
  }
  c.detailTextLabel.text=detail;
  c.accessoryType=(idx==self.progressIndex)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -7360,16 +7369,140 @@ static UIColor *AppThemeBgColor(void){
  return [UIColor colorWithDynamicProvider:
   ^UIColor*(UITraitCollection*trait){
    BOOL dark=trait.userInterfaceStyle==UIUserInterfaceStyleDark;
+   // 1.8.54 有背景图时透明优先于深色不用自定义:旧顺序
+   // 深色关自定义先返系统分组黑底,整层盖住窗口图层,
+   // 夜间只剩纯黑(探针 table bg rgba(0,0,0,1) 坐实)。
+   if(hasImg)return UIColor.clearColor; // 露窗口背景图层
    if(dark&&!AppThemeDarkCustom())
     return [UIColor.systemGroupedBackgroundColor
       resolvedColorWithTraitCollection:trait];
-   if(hasImg)return UIColor.clearColor; // 露窗口背景图层
    UIColor*c=HexColor(hex);
    return dark?AppThemeDarken(c,0.55):c;
   }];
 }
+// 1.8.58 草稿覆盖单一真相:主题页预览与整卡玻璃/预览卡
+// 共用同一入口,不再两套逻辑手动同步;-1无覆盖。
+static NSInteger AppThemeDraftGlass=-1;
+static NSInteger AppThemeDraftGlassStyle=-1;
+static NSString *AppThemeDraftCardHex=nil;
+static BOOL AppThemeDraftActive=NO;
+static BOOL AppThemeCardGlass(void){
+ if(AppThemeDraftGlass>=0)return AppThemeDraftGlass==1;
+ return [[NSUserDefaults standardUserDefaults]
+  boolForKey:@"liuyue.appTheme.cardGlass"];
+}
+// 1.8.57 玻璃分割线开关:默认关(藏线),开显示淡内缩线
+// 1.8.57 主题页草稿预览覆盖:-1无覆盖 0关 1开,离开/确认清
+static NSInteger AppThemeDraftSeparator=-1;
+static BOOL AppThemeCardSeparator(void){
+ if(AppThemeDraftSeparator>=0)return AppThemeDraftSeparator==1;
+ return [[NSUserDefaults standardUserDefaults]
+  boolForKey:@"liuyue.appTheme.cardSeparator"];
+}
+// 1.8.54 玻璃样式单一真相:0=液态(默认) 1=毛玻璃
+static NSInteger AppThemeGlassStyle(void){
+ if(AppThemeDraftGlassStyle>=0)return AppThemeDraftGlassStyle;
+ return [[NSUserDefaults standardUserDefaults]
+  integerForKey:@"liuyue.appTheme.cardGlassStyle"]==1?1:0;
+}
+static UIVisualEffect *AppThemeGlassEffectStyle(NSInteger style,
+  UITraitCollection*trait){
+ Class cls=NSClassFromString(@"UIGlassEffect");
+ if(cls){
+  // 液态必须 Clear 样式(1):旧 [[cls alloc]init] 是
+  // Regular 磨砂,夜间再叠黑 tint 只剩毛玻璃无清透
+  // 边缘高光。毛玻璃用 Regular(0)。
+  NSInteger gs=style==1?0:1;
+  id effect=nil;
+  if([cls respondsToSelector:@selector(effectWithStyle:)])
+   effect=((id(*)(id,SEL,NSInteger))objc_msgSend)(cls,
+     @selector(effectWithStyle:),gs);
+  SEL initSel=NSSelectorFromString(@"initWithStyle:");
+  if(!effect&&[cls instancesRespondToSelector:initSel])
+   effect=((id(*)(id,SEL,NSInteger))objc_msgSend)(
+     [cls alloc],initSel,gs);
+  if(!effect)effect=[[cls alloc]init];
+  if([effect respondsToSelector:@selector(setTintColor:)]){
+   BOOL dark=trait.userInterfaceStyle==UIUserInterfaceStyleDark;
+   // 液态 tint 极淡保清透高光;毛玻璃 tint 压深浅
+   UIColor*tint=style==1
+     ?(dark?[UIColor.blackColor colorWithAlphaComponent:0.25]
+           :[UIColor.whiteColor colorWithAlphaComponent:0.12])
+     :(dark?[UIColor.blackColor colorWithAlphaComponent:0.08]
+           :[UIColor.whiteColor colorWithAlphaComponent:0.04]);
+   ((void(*)(id,SEL,UIColor*))objc_msgSend)(effect,
+     @selector(setTintColor:),tint);
+  }
+  return effect;
+ }
+ return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+}
+static UIVisualEffect *AppThemeGlassEffectForTrait(UITraitCollection*trait){
+ return AppThemeGlassEffectStyle(AppThemeGlassStyle(),trait);
+}
+static UIColor *AppThemeCardColor(void);
+// 1.8.58 自定义卡片(发现书源卡/胶囊/分块卡/底栏)统一玻璃:
+// 玻璃时 AppThemeCardColor 为 clear,只设底色卡片就消失,
+// 必须垫整块玻璃层;非玻璃回卡片色。
+static NSHashTable *AppThemeGlassViews(void){
+ static NSHashTable*t; static dispatch_once_t once;
+ dispatch_once(&once,^{t=[NSHashTable weakObjectsHashTable];});
+ return t;
+}
+static const void *AppThemeGlassSigKey=&AppThemeGlassSigKey;
+static const void *AppThemeGlassRadiusKey=&AppThemeGlassRadiusKey;
+static void AppThemeApplyGlassToView(UIView*v,CGFloat radius){
+ if(!v)return;
+ [AppThemeGlassViews() addObject:v];
+ objc_setAssociatedObject(v,AppThemeGlassRadiusKey,@(radius),
+   OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ BOOL dark=v.traitCollection.userInterfaceStyle==
+   UIUserInterfaceStyleDark;
+ NSString*sig=[NSString stringWithFormat:@"%d-%ld-%d-%.0f",
+   AppThemeCardGlass(),(long)AppThemeGlassStyle(),dark,radius];
+ BOOL hasGlass=NO;
+ for(UIView*sub in v.subviews)if(sub.tag==7731)hasGlass=YES;
+ if([sig isEqualToString:objc_getAssociatedObject(
+      v,AppThemeGlassSigKey)]&&
+    (!AppThemeCardGlass()||hasGlass)){
+  if(!AppThemeCardGlass())v.backgroundColor=AppThemeCardColor();
+  return;
+ }
+ objc_setAssociatedObject(v,AppThemeGlassSigKey,sig,
+   OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ for(UIView*sub in [v.subviews copy])
+  if(sub.tag==7731)[sub removeFromSuperview];
+ if(AppThemeCardGlass()){
+  v.backgroundColor=UIColor.clearColor;
+  UIVisualEffectView*ev=[[UIVisualEffectView alloc]
+    initWithEffect:AppThemeGlassEffectForTrait(v.traitCollection)];
+  ev.tag=7731; ev.frame=v.bounds;
+  ev.autoresizingMask=UIViewAutoresizingFlexibleWidth|
+    UIViewAutoresizingFlexibleHeight;
+  ev.layer.cornerRadius=radius;
+  ev.layer.cornerCurve=kCACornerCurveContinuous;
+  ev.clipsToBounds=YES; ev.userInteractionEnabled=NO;
+  [v insertSubview:ev atIndex:0];
+ }else v.backgroundColor=AppThemeCardColor();
+}
+// 1.8.58 胶囊真玻璃:未选中垫玻璃层(不再半透明色冒充),
+// 选中蓝底不垫。按钮配置底色须清透明由调用方设。
+static void AppThemeApplyGlassToButton(UIButton*b,CGFloat radius,
+  BOOL blue){
+ if(!b)return;
+ if(blue||!AppThemeCardGlass()){
+  for(UIView*sub in [b.subviews copy])
+   if(sub.tag==7731)[sub removeFromSuperview];
+  objc_setAssociatedObject(b,AppThemeGlassSigKey,nil,
+    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return;
+ }
+ AppThemeApplyGlassToView(b,radius);
+}
 static UIColor *AppThemeCardColor(void){
- NSString*hex=AppThemeHex(@"liuyue.appTheme.cardHex");
+ if(AppThemeCardGlass())return UIColor.clearColor;
+ NSString*hex=AppThemeDraftActive?AppThemeDraftCardHex
+   :AppThemeHex(@"liuyue.appTheme.cardHex");
  BOOL hasImg=AppThemeHasImage();
  if(!hex&&!hasImg)return UIColor.secondarySystemGroupedBackgroundColor;
  return [UIColor colorWithDynamicProvider:
@@ -7386,6 +7519,295 @@ static UIColor *AppThemeCardColor(void){
    return dark?AppThemeDarken(c,0.35):c; // 卡片比背景压得浅一档
   }];
 }
+// 1.8.50 背景图透明度/模糊:草稿制同色值,确认才写盘。
+static CGFloat AppThemeImageOpacity(void){
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ if(![ud objectForKey:@"liuyue.appTheme.imageOpacity"])return 1;
+ return MIN(1,MAX(0.1,[ud doubleForKey:
+   @"liuyue.appTheme.imageOpacity"]));
+}
+static CGFloat AppThemeImageBlur(void){
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ if(![ud objectForKey:@"liuyue.appTheme.imageBlur"])return 0;
+ return MIN(30,MAX(0,[ud doubleForKey:
+   @"liuyue.appTheme.imageBlur"]));
+}
+static UIImage *AppThemeBlurredImage(UIImage*img,CGFloat radius){
+ if(!img||radius<0.5)return img;
+ CIImage*ci=[CIImage imageWithCGImage:img.CGImage];
+ if(!ci)return img;
+ CIFilter*f=[CIFilter filterWithName:@"CIGaussianBlur"];
+ [f setValue:ci forKey:kCIInputImageKey];
+ [f setValue:@(radius) forKey:kCIInputRadiusKey];
+ CIImage*out=f.outputImage;
+ if(!out)return img;
+ // 高斯边缘收缩:按原图 extent 裁回,避免四边透明
+ out=[out imageByCroppingToRect:ci.extent];
+ static CIContext*ctx; static dispatch_once_t once;
+ dispatch_once(&once,^{ctx=[CIContext contextWithOptions:nil];});
+ CGImageRef cg=[ctx createCGImage:out fromRect:ci.extent];
+ if(!cg)return img;
+ UIImage*r=[UIImage imageWithCGImage:cg scale:img.scale
+   orientation:img.imageOrientation];
+ CGImageRelease(cg);
+ return r;
+}
+// 1.8.50 卡片色单一真相:所有 insetGrouped 列表 cell 返回前
+// 统一走这里设主题卡片色(下载/设置等此前漏设仍系统白)。
+// plain 表(目录抽屉/发现左栏)自理底色,不动。
+// 1.8.54 窗口底单一真相:有背景图时窗口底恒不透明(背景色
+// 或系统分组底,深色按压暗规则),图片透明度透出它。绝不能
+// 被快照同步刷成 clear——clear 窗口后是黑,截图/切前后台
+// 后整屏闪暗(浅色也暗)。压暗只夜间:浅色 shade 恒 clear。
+static UIColor *AppThemeWindowBgColor(void){
+ NSString*bgHex=AppThemeHex(@"liuyue.appTheme.bgHex");
+ if(!bgHex)return [UIColor colorWithDynamicProvider:
+  ^UIColor*(UITraitCollection*trait){
+   // 1.8.54 夜间窗口底深灰非纯黑,低透明度图仍可辨
+   return trait.userInterfaceStyle==UIUserInterfaceStyleDark
+     ?[UIColor colorWithWhite:0.11 alpha:1]
+     :[UIColor.systemGroupedBackgroundColor
+       resolvedColorWithTraitCollection:trait]; }];
+ return [UIColor colorWithDynamicProvider:
+  ^UIColor*(UITraitCollection*trait){
+   BOOL dark=trait.userInterfaceStyle==UIUserInterfaceStyleDark;
+   if(dark&&!AppThemeDarkCustom())
+    return [UIColor.systemGroupedBackgroundColor
+      resolvedColorWithTraitCollection:trait];
+   UIColor*c=HexColor(bgHex);
+   return dark?AppThemeDarken(c,0.55):c;
+  }];
+}
+
+// 1.8.57 整卡一块玻璃:每行一块玻璃的边缘高光就是截图里
+// 的亮线(非系统分割线,关线也关不掉);打开系统线还会把
+// 卡片背景形状改方角。改为 section 整块玻璃垫底、cell
+// 全透明、系统线恒关,分割线开关只控制自绘淡内缩线。
+@interface AppThemeSectionGlass : NSObject
+@property(nonatomic,weak)UITableView*table;
+@property(nonatomic,strong)UIView*container;
+@property(nonatomic,copy)NSString*sig;
+@property(nonatomic)BOOL pending;
+- (void)schedule;
+- (void)rebuild;
+- (void)teardown;
+@end
+@implementation AppThemeSectionGlass
+- (void)schedule{
+ // 1.8.58 延一帧等自动行高落定:首帧 rectForRow 是估算高,
+ // 行间线 y 错位被裁,下载/设置页线不见。合并多次 schedule。
+ if(self.pending)return; self.pending=YES;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+   (int64_t)(0.03*NSEC_PER_SEC)),dispatch_get_main_queue(),
+   ^{self.pending=NO;[self rebuild];});
+}
+- (void)teardown{
+ [self.container removeFromSuperview]; self.container=nil; self.sig=nil;
+}
+- (void)rebuild{
+ UITableView*t=self.table; if(!t)return;
+ [t layoutIfNeeded];
+ if(!AppThemeCardGlass()){[self teardown];return;}
+ BOOL dark=t.traitCollection.userInterfaceStyle==
+   UIUserInterfaceStyleDark;
+ NSMutableString*sig=[NSMutableString stringWithFormat:
+  @"%ld-%d-%d-%.0fx%.0f",(long)AppThemeGlassStyle(),dark,
+  AppThemeCardSeparator(),t.contentSize.width,t.contentSize.height];
+ NSMutableArray<NSValue*>*rects=[NSMutableArray array];
+ NSMutableArray<NSArray*>*bounds=[NSMutableArray array];
+ NSInteger secs=[t numberOfSections];
+ for(NSInteger sec=0;sec<secs;sec++){
+  NSInteger rows=[t numberOfRowsInSection:sec];
+  if(rows<1)continue;
+  CGRect first=[t rectForRowAtIndexPath:
+    [NSIndexPath indexPathForRow:0 inSection:sec]];
+  CGRect last=[t rectForRowAtIndexPath:
+    [NSIndexPath indexPathForRow:rows-1 inSection:sec]];
+  if(CGRectIsEmpty(first))continue;
+  // 卡片左右:cell frame 已含 insetGrouped 内缩;rectForRow
+  // 若给全宽则按系统卡片边距(左16/右避让)内缩兜底。
+  CGFloat x=first.origin.x,w=first.size.width;
+  if(t.style==UITableViewStylePlain){x=12;w=t.bounds.size.width-24;}
+  else if(x<1){x=16;w=t.bounds.size.width-16-
+    MAX(16.0,t.safeAreaInsets.right);}
+  CGRect card=CGRectMake(x,first.origin.y,w,
+    CGRectGetMaxY(last)-first.origin.y);
+  [rects addObject:[NSValue valueWithCGRect:card]];
+  NSMutableArray<NSNumber*>*ys=[NSMutableArray array];
+  for(NSInteger r=0;r<rows-1;r++){
+   CGRect rr=[t rectForRowAtIndexPath:
+     [NSIndexPath indexPathForRow:r inSection:sec]];
+   [ys addObject:@(CGRectGetMaxY(rr)-card.origin.y)];
+  }
+  [bounds addObject:ys];
+  [sig appendFormat:@"|%.0f,%.0f,%.0f,%.0f",
+    card.origin.x,card.origin.y,card.size.width,card.size.height];
+  for(NSNumber*yn in ys)[sig appendFormat:@",%.0f",yn.doubleValue];
+ }
+ if([sig isEqualToString:self.sig]&&self.container.superview==t)return;
+ self.sig=sig;
+ if(!self.container){
+  self.container=[[UIView alloc]init];
+  self.container.tag=7730;
+  self.container.userInteractionEnabled=NO;
+  self.container.backgroundColor=UIColor.clearColor;
+ }
+ self.container.frame=CGRectMake(0,0,
+   MAX(t.contentSize.width,t.bounds.size.width),
+   MAX(t.contentSize.height,t.bounds.size.height));
+ if(self.container.superview!=t)
+  [t insertSubview:self.container atIndex:0];
+ for(UIView*v in [self.container.subviews copy])
+  [v removeFromSuperview];
+ [rects enumerateObjectsUsingBlock:
+  ^(NSValue*val,NSUInteger idx,BOOL*stop){
+   CGRect card=val.CGRectValue;
+   UIVisualEffectView*ev=[[UIVisualEffectView alloc]
+     initWithEffect:AppThemeGlassEffectForTrait(t.traitCollection)];
+   ev.frame=card;
+   ev.layer.cornerRadius=t.style==UITableViewStylePlain?18:26;
+   ev.layer.cornerCurve=kCACornerCurveContinuous;
+   ev.clipsToBounds=YES;
+   ev.userInteractionEnabled=NO;
+   [self.container addSubview:ev];
+   if(AppThemeCardSeparator()){
+    for(NSNumber*yn in bounds[idx]){
+     UIView*line=[[UIView alloc]initWithFrame:CGRectMake(
+       16,yn.doubleValue-0.25,card.size.width-32,0.5)];
+     line.backgroundColor=[UIColor.labelColor
+       colorWithAlphaComponent:0.16];
+     [ev.contentView addSubview:line];
+    }
+   }
+  }];
+}
+@end
+static NSHashTable *AppThemeGlassTables(void){
+ static NSHashTable*t; static dispatch_once_t once;
+ dispatch_once(&once,^{t=[NSHashTable weakObjectsHashTable];});
+ return t;
+}
+static AppThemeSectionGlass *AppThemeGlassMgr(UITableView*t){
+ static const void*k=&k;
+ AppThemeSectionGlass*m=objc_getAssociatedObject(t,k);
+ if(!m){
+  m=[[AppThemeSectionGlass alloc]init]; m.table=t;
+  objc_setAssociatedObject(t,k,m,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ [AppThemeGlassTables() addObject:t];
+ return m;
+}
+// 1.8.58 plain表模式:0整卡 1透明面板(书签sheet自带玻璃)
+// 2仅选中行(发现左栏) 3跳过(阅读目录/段评表,保持原样)
+static const void *AppThemeTableModeKey=&AppThemeTableModeKey;
+static void AppThemeSetTableMode(UITableView*t,NSInteger mode){
+ objc_setAssociatedObject(t,AppThemeTableModeKey,@(mode),
+   OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static NSInteger AppThemeTableMode(UITableView*t){
+ return [objc_getAssociatedObject(t,AppThemeTableModeKey)
+   integerValue];
+}
+static const void *AppThemeCellSelectedKey=&AppThemeCellSelectedKey;
+static void AppThemeReconcileAll(void){
+ for(UITableView*t in [AppThemeGlassTables() allObjects])
+  [AppThemeGlassMgr(t) schedule];
+ for(UIView*v in [AppThemeGlassViews() allObjects]){
+  NSNumber*r=objc_getAssociatedObject(v,AppThemeGlassRadiusKey);
+  if(r)AppThemeApplyGlassToView(v,r.doubleValue);
+ }
+}
+static void AppThemeApplyCardCell(UITableViewCell*c,UITableView*t){
+ if(!c||!t)return;
+ NSInteger mode=AppThemeTableMode(t);
+ if(mode==3)return; // 阅读目录/段评表保持原样
+ BOOL plain=t.style==UITableViewStylePlain;
+ // 1.8.58 选中高亮不盖玻璃:玻璃时淡色,非玻璃回系统
+ if(AppThemeCardGlass()){
+  UIView*sel=[UIView new];
+  sel.backgroundColor=[UIColor.labelColor
+    colorWithAlphaComponent:0.08];
+  c.selectedBackgroundView=sel;
+ }else c.selectedBackgroundView=nil;
+ if(mode==1){ // 透明面板:只管分割线开关
+  BOOL show=!AppThemeCardGlass()||AppThemeCardSeparator();
+  t.separatorStyle=show?UITableViewCellSeparatorStyleSingleLine
+    :UITableViewCellSeparatorStyleNone;
+  UIView*hl=[t.tableHeaderView viewWithTag:7733];
+  if(hl)hl.hidden=!show;
+  c.backgroundColor=UIColor.clearColor;
+  c.contentView.backgroundColor=UIColor.clearColor;
+  return;
+ }
+ if(mode==2){ // 仅选中行真玻璃/卡片色,其余透明
+  t.separatorStyle=UITableViewCellSeparatorStyleNone;
+  BOOL sel=[objc_getAssociatedObject(c,AppThemeCellSelectedKey)
+    boolValue];
+  if(sel&&AppThemeCardGlass()){
+   c.backgroundColor=UIColor.clearColor;
+   c.contentView.backgroundColor=UIColor.clearColor;
+   AppThemeApplyGlassToView(c.contentView,10);
+  }else{
+   for(UIView*sub in [c.contentView.subviews copy])
+    if(sub.tag==7731)[sub removeFromSuperview];
+   objc_setAssociatedObject(c.contentView,AppThemeGlassSigKey,nil,
+     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+   c.backgroundColor=sel?AppThemeCardColor():UIColor.clearColor;
+   c.contentView.backgroundColor=UIColor.clearColor;
+  }
+  return;
+ }
+ if(AppThemeCardGlass()){
+  t.separatorStyle=UITableViewCellSeparatorStyleNone;
+  c.backgroundColor=UIColor.clearColor;
+  c.contentView.backgroundColor=UIColor.clearColor;
+  if(c.backgroundView.tag>=7723&&c.backgroundView.tag<=7726)
+   c.backgroundView=nil;
+  [AppThemeGlassMgr(t) schedule];
+  return;
+ }
+ [AppThemeGlassMgr(t) teardown];
+ if(c.backgroundView.tag>=7723&&c.backgroundView.tag<=7726)c.backgroundView=nil;
+ t.separatorStyle=UITableViewCellSeparatorStyleSingleLine;
+ t.separatorColor=nil;
+ c.backgroundColor=AppThemeCardColor();
+ c.contentView.backgroundColor=UIColor.clearColor;
+}
+// 1.8.58 对账触发统一:出现/布局/外观变化都 schedule
+// (签名防重复重建),不再只靠新cell生成——首帧行高未落定、
+// 滚动复用、切外观无新cell时线错位/不见的根因。
+@interface UIViewController (AppThemeReconcile)
+@end
+@implementation UIViewController (AppThemeReconcile)
++ (void)load{
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  struct{SEL a;SEL b;} pairs[]={
+   {@selector(viewWillAppear:),@selector(lyThemeViewWillAppear:)},
+   {@selector(viewWillLayoutSubviews),
+    @selector(lyThemeViewWillLayoutSubviews)},
+   {@selector(traitCollectionDidChange:),
+    @selector(lyThemeTraitCollectionDidChange:)}};
+  for(int i=0;i<3;i++){
+   Method m1=class_getInstanceMethod(self,pairs[i].a);
+   Method m2=class_getInstanceMethod(self,pairs[i].b);
+   if(m1&&m2)method_exchangeImplementations(m1,m2);
+  }
+ });
+}
+- (void)lyThemeViewWillAppear:(BOOL)a{
+ [self lyThemeViewWillAppear:a]; AppThemeReconcileAll();
+}
+- (void)lyThemeViewWillLayoutSubviews{
+ [self lyThemeViewWillLayoutSubviews]; AppThemeReconcileAll();
+}
+- (void)lyThemeTraitCollectionDidChange:(UITraitCollection*)p{
+ [self lyThemeTraitCollectionDidChange:p];
+ if(p.userInterfaceStyle!=
+    self.traitCollection.userInterfaceStyle)
+  AppThemeReconcileAll();
+}
+@end
 // 1.7.33 设置类边距:左保持系统默认(regular20/compact16,
 // 不再强改16),只定右避让MAX(16,safe.right)(外屏/内屏
 // 横屏84贴右栏左界,内竖/普通屏16)。右安全区取view与
@@ -7410,8 +7832,21 @@ static void AppThemeInstallBackground(UIWindow*w){
  if(!AppThemeHasImage())return;
  UIImage*img=[UIImage imageWithContentsOfFile:AppThemeImagePath()];
  if(!img)return;
+ img=AppThemeBlurredImage(img,AppThemeImageBlur());
+ // 1.8.50 图片优先修层级:旧版图钉窗口底层,tab/nav容器
+ // 实底整层盖住看不见。窗口底改背景色(透明度<1时透出
+ // 它),容器层全清透明,页面底 AppThemeBgColor 有图时
+ // 本就透明,图才能真正露出来。
+ w.backgroundColor=AppThemeWindowBgColor(); // 1.8.54 单一真相恒不透明
+ UIViewController*root=w.rootViewController;
+ root.view.backgroundColor=UIColor.clearColor;
+ if([root isKindOfClass:UITabBarController.class])
+  for(UIViewController*vc in
+      ((UITabBarController*)root).viewControllers)
+   vc.view.backgroundColor=UIColor.clearColor;
  UIImageView*iv=[[UIImageView alloc]initWithImage:img];
  iv.tag=7711; iv.frame=w.bounds;
+ iv.alpha=AppThemeImageOpacity();
  iv.autoresizingMask=UIViewAutoresizingFlexibleWidth|
    UIViewAutoresizingFlexibleHeight;
  iv.contentMode=UIViewContentModeScaleAspectFill;
@@ -7424,9 +7859,9 @@ static void AppThemeInstallBackground(UIWindow*w){
   ^UIColor*(UITraitCollection*trait){
    BOOL dark=trait.userInterfaceStyle==UIUserInterfaceStyleDark;
    if(dark)return AppThemeDarkCustom()
-     ?[UIColor.blackColor colorWithAlphaComponent:0.55]
-     :UIColor.clearColor; // 深色不用自定义时页面实底盖图
-   return [UIColor.blackColor colorWithAlphaComponent:0.08];
+     ?[UIColor.blackColor colorWithAlphaComponent:0.35]
+     :[UIColor.blackColor colorWithAlphaComponent:0.45]; // 1.8.54 关自定义也露图,压暗稍重
+   return UIColor.clearColor; // 1.8.50 浅色不再盖一层灰
   }];
  [iv addSubview:shade];
  [w insertSubview:iv atIndex:0];
@@ -8506,9 +8941,9 @@ static NSString *CommentDayText(double ts){
 }
 - (void)viewDidLoad{
  [super viewDidLoad];
- self.view.backgroundColor=[UIColor colorWithRed:0.965 green:0.937
-  blue:0.886 alpha:1];
+ self.view.backgroundColor=AppThemeBgColor(); // 1.8.58 不再写死米色
  self.tableView.backgroundColor=self.view.backgroundColor;
+ AppThemeSetTableMode(self.tableView,3); // 卡片逐张玻璃,表本身跳过
  self.tableView.separatorStyle=UITableViewCellSeparatorStyleNone;
  self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
   initWithBarButtonSystemItem:UIBarButtonSystemItemClose
@@ -8668,6 +9103,7 @@ static NSString *CommentDayText(double ts){
   c.textLabel.textColor=UIColor.secondaryLabelColor;
   c.textLabel.text=[_state isEqualToString:@"loading"]
     ?@"正在加载段评…":_state;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  NSDictionary*it=_items[ip.row];
@@ -8678,11 +9114,7 @@ static NSString *CommentDayText(double ts){
   c.selectionStyle=UITableViewCellSelectionStyleNone;
   c.backgroundColor=[UIColor clearColor];
   UIView*card=[UIView new]; card.tag=1;
-  card.backgroundColor=[UIColor colorWithRed:0.992 green:0.984
-   blue:0.965 alpha:1];
   card.layer.cornerRadius=14;
-  card.layer.borderWidth=0.5;
-  card.layer.borderColor=[UIColor colorWithWhite:0.85 alpha:1].CGColor;
   [c.contentView addSubview:card];
   UIImageView*av=[UIImageView new]; av.tag=2;
   av.layer.cornerRadius=20; av.clipsToBounds=YES;
@@ -8714,6 +9146,9 @@ static NSString *CommentDayText(double ts){
  UIView*card=[c.contentView viewWithTag:1];
  CGFloat rowH=[self tableView:t heightForRowAtIndexPath:ip];
  card.frame=CGRectMake(12,5,cardW,rowH-10);
+ AppThemeApplyGlassToView(card,14); // 1.8.58 玻璃/卡片色统一
+ card.layer.borderWidth=AppThemeCardGlass()?0:0.5;
+ card.layer.borderColor=UIColor.separatorColor.CGColor;
  UIImageView*av=(UIImageView*)[card viewWithTag:2];
  av.frame=CGRectMake(16,14,40,40); av.image=nil;
  NSString*avatar=S(it[@"avatar"]);
@@ -8750,6 +9185,7 @@ static NSString *CommentDayText(double ts){
   S(it[@"like"]).length?S(it[@"like"]):@"0",
   S(it[@"reply"]).length?S(it[@"reply"]):@"0"];
  meta.frame=CGRectMake(16,y,tw,24);
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 @end
@@ -8914,6 +9350,7 @@ static UIButtonConfiguration* ReaderNativeButtonConfig(
  _table.insetsLayoutMarginsFromSafeArea=NO; // 1.6.19 表不吃右安全区
  _table.insetsContentViewsToSafeArea=NO; // 1.6.19 cell/swipe删除钮靠右边缘
  _table.preservesSuperviewLayoutMargins=NO;
+ AppThemeSetTableMode(_table,1); // 1.8.58 透明面板只管分割线开关
  _table.separatorStyle=UITableViewCellSeparatorStyleSingleLine;
  _table.separatorInset=UIEdgeInsetsMake(0,56,0,16);
  // 1.6.19 顶部分割线与行分割线统一:左缩进56让开左侧书签图标与文字对齐,右缩进16正常边距/
@@ -8921,7 +9358,7 @@ static UIButtonConfiguration* ReaderNativeButtonConfig(
  // 左缩进16的行线不一致)。
  UIView*th=[[UIView alloc]initWithFrame:CGRectMake(0,0,0,0.5)];
  th.backgroundColor=UIColor.clearColor;
- UIView*thLine=[UIView new];
+ UIView*thLine=[UIView new]; thLine.tag=7733;
  thLine.backgroundColor=UIColor.separatorColor;
  thLine.translatesAutoresizingMaskIntoConstraints=NO;
  [th addSubview:thLine];
@@ -8986,6 +9423,7 @@ static UIButtonConfiguration* ReaderNativeButtonConfig(
   c.textLabel.textAlignment=NSTextAlignmentLeft;
   c.detailTextLabel.text=nil;
   c.selectionStyle=UITableViewCellSelectionStyleNone;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  c.textLabel.textAlignment=NSTextAlignmentLeft;
@@ -9007,6 +9445,7 @@ static UIButtonConfiguration* ReaderNativeButtonConfig(
  c.detailTextLabel.text=[meta componentsJoinedByString:@" · "];
  c.detailTextLabel.numberOfLines=2;
  c.detailTextLabel.textColor=UIColor.secondaryLabelColor;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -9856,21 +10295,23 @@ static UIVisualEffect *ReaderGlassEffectInteractive(BOOL *isGlass,BOOL interacti
 // 口径(AppThemeCardColor卡色/系统卡圆角10无边框),内边距左右16上下6。
 - (UIView*)embCardWithRows:(NSArray<UIView*>*)rows{
  UIView*card=[UIView new];
- card.backgroundColor=AppThemeCardColor();
  card.layer.cornerRadius=10; // 1.7.28 同insetGrouped系统卡圆角
  card.clipsToBounds=YES;
  // 1.7.28 卡内行间系统分隔线(同insetGrouped行分隔,左缩进16)
  NSMutableArray<UIView*>*withSep=[NSMutableArray array];
  for(NSUInteger i=0;i<rows.count;i++){
-  if(i){ UIView*sep=[UIView new];
-   sep.backgroundColor=UIColor.separatorColor;
+  if(i&&(!AppThemeCardGlass()||AppThemeCardSeparator())){
+   UIView*sep=[UIView new]; // 1.8.58 分割线开关统一
+   sep.backgroundColor=AppThemeCardGlass()
+     ?[UIColor.labelColor colorWithAlphaComponent:0.16]
+     :UIColor.separatorColor;
    [sep.heightAnchor constraintEqualToConstant:1.0/UIScreen.mainScreen.scale].active=YES;
    UIView*wrap=[UIView new];
    sep.translatesAutoresizingMaskIntoConstraints=NO;
    [wrap addSubview:sep];
    [NSLayoutConstraint activateConstraints:@[
     [sep.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor],
-    [sep.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:16],
+    [sep.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor], // 1.8.58 原+16伸出卡外
     [sep.topAnchor constraintEqualToAnchor:wrap.topAnchor],
     [sep.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor]]];
    [withSep addObject:wrap]; }
@@ -9884,6 +10325,7 @@ static UIVisualEffect *ReaderGlassEffectInteractive(BOOL *isGlass,BOOL interacti
   [col.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
   [col.topAnchor constraintEqualToAnchor:card.topAnchor constant:6],
   [col.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-6]]];
+ AppThemeApplyGlassToView(card,10); // 1.8.58
  return card;
 }
 - (void)buildEmbeddedLayout{
@@ -11322,10 +11764,10 @@ static NSString *ProbePopupStyleDump(void){
  dispatch_async(dispatch_get_global_queue(
    QOS_CLASS_USER_INITIATED,0),^{
   NSMutableString*out=[NSMutableString stringWithString:
-   @"都阅探针日志 1.8.49 build699\n"];
+   @"都阅探针日志 1.8.60 build710\n"];
   [out appendString:CrashLogExportText()];
   NSString*path=[NSTemporaryDirectory()
-   stringByAppendingPathComponent:@"liuyue-probe-log-1.8.49.txt"];
+   stringByAppendingPathComponent:@"liuyue-probe-log-1.8.53.txt"];
   [out writeToFile:path atomically:YES
    encoding:NSUTF8StringEncoding error:nil];
   dispatch_async(dispatch_get_main_queue(),^{
@@ -11367,12 +11809,12 @@ static void ProbeOverlayInstall(void){
  gProbeOverlayBtn.layer.borderWidth=0;
  gProbeOverlayBtn.layer.borderColor=
    [UIColor.whiteColor colorWithAlphaComponent:0.6].CGColor;
- [gProbeOverlayBtn setTitle:@"! 1.8.49" forState:UIControlStateNormal];
+ [gProbeOverlayBtn setTitle:@"! 1.8.60" forState:UIControlStateNormal];
  [gProbeOverlayBtn setTitleColor:UIColor.whiteColor
    forState:UIControlStateNormal];
  gProbeOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.49";
+ gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.60";
  CGRect b=gProbeWindow.bounds;
  gProbeOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2,88,38);
@@ -11392,7 +11834,7 @@ static void ProbeOverlayInstall(void){
    forState:UIControlStateNormal];
  gLogOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gLogOverlayBtn.accessibilityLabel=@"探针日志导出 1.8.49";
+ gLogOverlayBtn.accessibilityLabel=@"探针日志导出 1.8.60";
  gLogOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2+44,88,38);
  gLogOverlayBtn.autoresizingMask=
@@ -11420,7 +11862,7 @@ static UIButton *MakePageProbeButton(id target,SEL action){
  [b setTitle:@"! 1.8.46" forState:UIControlStateNormal];
  [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
  b.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- b.accessibilityLabel=@"坐标探针 1.8.49";
+ b.accessibilityLabel=@"坐标探针 1.8.60";
  [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
  b.hidden=YES; // 0.2.2 单层探针：只显顶层overlay一颗，此钮仅转发导出
  return b;
@@ -11460,7 +11902,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
                             NSString*slug,UIButton*btn){
  UIEdgeInsets safe=vc.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读%@页坐标探针 1.8.49 【%@】\n",page,ProbeScreenForm(vc)];
+ [out appendFormat:@"阅读%@页坐标探针 1.8.60 【%@】\n",page,ProbeScreenForm(vc)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(vc)];
  [out appendFormat:@"page=%@ vcClass=%@ title=%@\n",page,
    NSStringFromClass(vc.class),vc.title?:@""];
@@ -11677,7 +12119,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
    [out appendFormat:@"downloadWebProbe:\n%@\n",wi]; }@catch(NSException*e){}
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-%@-probe-1.8.49-%@.txt",slug,ProbeScreenSlug(vc)]];
+   [NSString stringWithFormat:@"liuyue-%@-probe-1.8.60-%@.txt",slug,ProbeScreenSlug(vc)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -27558,7 +28000,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  // 悬浮按钮/标题胶囊/阅读竖条的 frame 与中心，核对右栏对齐。
  UIEdgeInsets safe=self.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读页坐标探针 1.8.49 【%@】\n",ProbeScreenForm(self)];
+ [out appendFormat:@"阅读页坐标探针 1.8.60 【%@】\n",ProbeScreenForm(self)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(self)];
  [out appendFormat:@"probe138Context=%@\n",[self probe138Context]];
  [out appendFormat:@"probe138TabBar=%@\n",[self probe138TabBarState]];
@@ -28064,7 +28506,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
    sideCX-[self measuredNavButtonCenterX]];
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-reader-probe-1.8.49-%@.txt",ProbeScreenSlug(self)]];
+   [NSString stringWithFormat:@"liuyue-reader-probe-1.8.60-%@.txt",ProbeScreenSlug(self)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -32841,6 +33283,8 @@ static NSString *VideoProbeHostExt(NSURL*u){
   c.accessoryType=UITableViewCellAccessoryNone;
   c.detailTextLabel.text=nil;
   c.imageView.image=nil;
+  AppThemeSetTableMode(t,0);
+  AppThemeApplyCardCell(c,t); // 1.8.58 plain整卡玻璃
   return c;
  }
  NSInteger idx=self.filtered.count?
@@ -32862,6 +33306,7 @@ static NSString *VideoProbeHostExt(NSURL*u){
   UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
  c.imageView.image=vol?nil:[UIImage systemImageNamed:
   idx==self.playing?@"waveform":@"headphones"];
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -35560,8 +36005,8 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  _progressL.textAlignment=NSTextAlignmentCenter; // 1.5.4 非重点色,放底部两按钮下方空闲区
  _progressL.numberOfLines=1; _progressL.lineBreakMode=NSLineBreakByTruncatingTail;
  _bottomBar=[UIView new];
- _bottomBar.backgroundColor=AppThemeCardColor(); // 1.6.54 底栏系统卡片色
  [self.view addSubview:_bottomBar];
+ AppThemeApplyGlassToView(_bottomBar,0); // 1.8.58
  [_bottomBar addSubview:_progressL]; // 从滚动内容移到固定底栏,不再被底栏遮住
  _shelfBtn=[self pill:@"" filled:NO action:@selector(toggleShelf)];
  [_bottomBar addSubview:_shelfBtn];
@@ -37288,6 +37733,7 @@ static NSString *WordTextShort(NSString*w){
   };
   [c configureWithHistory:[self history]
     width:MAX(t.bounds.size.width-t.layoutMargins.left-t.layoutMargins.right,200)];
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  if([self sectionIsTop:ip.section]&&ip.row<(NSInteger)_sourceStatus.count){
@@ -37304,6 +37750,7 @@ static NSString *WordTextShort(NSString*w){
                      :UITableViewCellAccessoryDisclosureIndicator;
   c.textLabel.textColor=cur?UIColor.systemBlueColor:UIColor.secondaryLabelColor;
   c.selectionStyle=UITableViewCellSelectionStyleDefault;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  if([self sectionIsTop:ip.section]){
@@ -37316,6 +37763,7 @@ static NSString *WordTextShort(NSString*w){
   c.imageView.image=[UIImage systemImageNamed:@"lock.fill"];
   c.imageView.tintColor=UIColor.systemOrangeColor;
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  SearchResultCell*c=[t dequeueReusableCellWithIdentifier:@"sr" forIndexPath:ip];
@@ -37323,12 +37771,14 @@ static NSString *WordTextShort(NSString*w){
  if(row<(NSInteger)_localVisible.count){
   NSDictionary*loc=_localVisible[row];
   [c configureWithDisplay:loc[@"display"] badgeText:@"本地" isVideo:[loc[@"isVideo"] boolValue]];
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  NSDictionary*g=_visible[row-(NSInteger)_localVisible.count];
  NSDictionary*first=[g[@"entries"] firstObject];
  [c configureWithDisplay:g[@"display"] count:[g[@"entries"] count]
    isVideo:EntryIsVideo(first,first[@"source"])];
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -37909,6 +38359,7 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
   c.imageView.image=[UIImage systemImageNamed:@"lock.fill"];
   c.imageView.tintColor=UIColor.systemOrangeColor;
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  if(!_books.count){
@@ -37918,6 +38369,7 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
   c.detailTextLabel.text=_loading?[NSString stringWithFormat:@"%@ 请求中…",SourceDisplayName(self.source)]
     :[NSString stringWithFormat:@"%@ 状态 %ld 返回 %lu 字，下拉或返回换个入口试试",SourceDisplayName(self.source),(long)_lastStatus,(unsigned long)_lastLen];
   c.selectionStyle=UITableViewCellSelectionStyleNone;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  SearchResultCell*c=[t dequeueReusableCellWithIdentifier:@"sr" forIndexPath:ip];
@@ -37931,6 +38383,7 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
    @"kind":b[@"kind"]?:@"",@"wordCount":b[@"wordCount"]?:@"",@"chapterCount":b[@"chapterCount"]?:@""};
  // 1.6.36 发现列表从单个书源进入,恒为一个源,不再显示「1个源」标签
  [c configureWithDisplay:d badgeText:nil isVideo:EntryIsVideo(b,self.source)];
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)prefetchBooksFrom:(NSInteger)start count:(NSInteger)n{
@@ -38036,6 +38489,7 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
    loginColor:SourceLoginStatusColor(src)];
  c.accessoryType=UITableViewCellAccessoryNone;
  c.accessoryView=SourceCheckAccessory(cur);
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -38059,6 +38513,7 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
  UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"cat"]?:
   [[UITableViewCell alloc]initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"cat"];
  c.textLabel.text=_entries[ip.row][@"title"];
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  c.accessoryType=UITableViewCellAccessoryDisclosureIndicator; return c; }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
  [t deselectRowAtIndexPath:ip animated:YES];
@@ -38109,6 +38564,7 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
  _left.backgroundColor=AppThemeBgColor(); // 1.6.54 左栏分组底(橙标题区定版不变)
  _left.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
  _left.insetsContentViewsToSafeArea=NO; _left.insetsLayoutMarginsFromSafeArea=NO;
+ AppThemeSetTableMode(_left,2); // 1.8.58 仅选中行玻璃
  _left.separatorStyle=UITableViewCellSeparatorStyleNone;
  _left.rowHeight=52; [self.view addSubview:_left];
  _left.translatesAutoresizingMaskIntoConstraints=NO;
@@ -38174,9 +38630,11 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
  c.textLabel.textAlignment=NSTextAlignmentLeft; // 1.4.4 左侧分类左对齐
  c.indentationWidth=12; c.indentationLevel=1; c.layoutMargins=UIEdgeInsetsMake(0,12,0,8);
  c.textLabel.numberOfLines=2;
- c.backgroundColor=ip.row==_selected?AppThemeCardColor():UIColor.clearColor; // 1.6.54 选中行系统卡片色
  c.textLabel.textColor=ip.row==_selected?UIColor.systemOrangeColor:UIColor.secondaryLabelColor;
  c.selectionStyle=UITableViewCellSelectionStyleNone;
+ objc_setAssociatedObject(c,AppThemeCellSelectedKey,
+   @(ip.row==_selected),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ AppThemeApplyCardCell(c,t); // 1.8.58 选中行真玻璃
  return c; }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
  [self selectEntry:ip.row]; }
@@ -38653,9 +39111,9 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
  _builtSourceName=SourceDisplayName(_source);
  CGFloat cardW=topAvail-24;
  _sourceBtn=[UIButton buttonWithType:UIButtonTypeSystem];
- _sourceBtn.backgroundColor=AppThemeCardColor(); // 1.6.54 系统默认卡片色
  _sourceBtn.layer.cornerRadius=16;
- _sourceBtn.frame=CGRectMake(12,y,cardW,86); // 1.8.28 右侧列撤掉,卡高恢复正常(此前94为对齐两钮加高)
+ _sourceBtn.frame=CGRectMake(12,y,cardW,86);
+ AppThemeApplyGlassToView(_sourceBtn,16); // 1.8.58 玻璃卡不消失 // 1.8.28 右侧列撤掉,卡高恢复正常(此前94为对齐两钮加高)
  _sourceBtn.accessibilityLabel=[NSString stringWithFormat:@"当前书源 %@,点按切换",_builtSourceName];
  [_sourceBtn addTarget:self action:@selector(pickSource) forControlEvents:UIControlEventTouchUpInside];
  [_content addSubview:_sourceBtn];
@@ -38768,7 +39226,7 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
      gc.cornerStyle=UIButtonConfigurationCornerStyleFixed;
      gc.background.cornerRadius=16;
      gc.background.backgroundColor=isSel
-      ?UIColor.systemBlueColor:AppThemeCardColor();
+      ?UIColor.systemBlueColor:UIColor.clearColor;
      gc.baseForegroundColor=isSel
       ?UIColor.whiteColor:UIColor.labelColor;
      b.configuration=gc; }
@@ -38776,6 +39234,8 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
      @{NSFontAttributeName:[UIFont systemFontOfSize:14
        weight:UIFontWeightMedium]}].width)+24;
     b.frame=CGRectMake(ax,2,bw,32);
+    AppThemeApplyGlassToButton(b,16,isSel); // 1.8.58 真玻璃
+    if(!isSel&&!AppThemeCardGlass()){UIButtonConfiguration*gc2=b.configuration;gc2.background.backgroundColor=AppThemeCardColor();b.configuration=gc2;}
     [arow addSubview:b]; ax+=bw+6;
     NSDictionary*src=_source;
     if(isSel&&[en[@"chars"] isKindOfClass:NSArray.class]){
@@ -38879,11 +39339,13 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
    { UIButtonConfiguration*gc=b.configuration;
     gc.cornerStyle=UIButtonConfigurationCornerStyleFixed;
     gc.background.cornerRadius=16;
-    gc.background.backgroundColor=AppThemeCardColor();
+    gc.background.backgroundColor=UIColor.clearColor;
     gc.baseForegroundColor=UIColor.labelColor;
     b.configuration=gc; }
    if(cx+bw>avail-12&&cx>12){ cx=12; y+=38; }
    b.frame=CGRectMake(cx,y,bw,32);
+   AppThemeApplyGlassToButton(b,16,NO);
+   if(!AppThemeCardGlass()){UIButtonConfiguration*gc2=b.configuration;gc2.background.backgroundColor=AppThemeCardColor();b.configuration=gc2;}
    [_content addSubview:b]; cx+=bw+6;
    [b addAction:[UIAction actionWithHandler:^(__kindof UIAction*a){
      [ws openEntry:en]; }] forControlEvents:UIControlEventTouchUpInside];
@@ -39727,10 +40189,11 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
                                :UIButtonConfiguration.plainButtonConfiguration;
    cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
    cfg.contentInsets=NSDirectionalEdgeInsetsMake(7,12,7,12); // 1.6.40 书架/视频胶囊文字两侧空隙收紧(18->12)
-   cfg.baseBackgroundColor=on?UIColor.systemBlueColor:AppThemeCardColor(); // 1.6.54 未选胶囊同系统卡片色
+   cfg.baseBackgroundColor=on?UIColor.systemBlueColor:(AppThemeCardGlass()?UIColor.clearColor:AppThemeCardColor());
    cfg.baseForegroundColor=on?UIColor.whiteColor:UIColor.labelColor;
    cfg.title=[b titleForState:UIControlStateNormal];
    b.configuration=cfg;
+   AppThemeApplyGlassToButton(b,18,on); // 1.8.58 真玻璃
  }
 }
 
@@ -40180,6 +40643,7 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
      [edit.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
      [edit.widthAnchor constraintEqualToConstant:36],
      [edit.heightAnchor constraintEqualToConstant:36]]]; }
+ AppThemeApplyCardCell(c,tv); // 1.8.50 卡片色统一
  return c; }
 - (void)tableView:(UITableView*)tv didSelectRowAtIndexPath:(NSIndexPath*)ip{
  [tv deselectRowAtIndexPath:ip animated:YES];
@@ -41660,6 +42124,7 @@ static NSString *WebCaptchaFixJS(void){
      c.detailTextLabel.text=@"保存的登录态已失效，点下方重新登录";
      c.textLabel.textColor=UIColor.systemOrangeColor;
    }
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  if(ip.section==0&&ip.row==1&&[self hasGenericWebLogin]){
@@ -41668,6 +42133,7 @@ static NSString *WebCaptchaFixJS(void){
    c.detailTextLabel.text=@"用下载页浏览器登录，完成后点「保存登录态」自动抓取 Token/Cookie";
    c.imageView.image=[UIImage systemImageNamed:@"globe"];
    c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  if(ip.section==0&&ip.row==[self clearRowIndex]){
@@ -41675,6 +42141,7 @@ static NSString *WebCaptchaFixJS(void){
    c.textLabel.textColor=UIColor.systemRedColor;
    c.detailTextLabel.text=@"清除保存的 Token/Cookie，回到游客态";
    c.imageView.image=[UIImage systemImageNamed:@"trash"];
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  if(!_items.count){
@@ -41682,6 +42149,7 @@ static NSString *WebCaptchaFixJS(void){
    c.textLabel.text=lu?@"去登录":@"执行登录";
    c.detailTextLabel.text=lu?:@"该书源未提供 loginUi";
    c.imageView.image=[UIImage systemImageNamed:@"person.crop.circle"];
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  NSDictionary*it=_items[ip.row];
@@ -41719,6 +42187,7 @@ static NSString *WebCaptchaFixJS(void){
        [tf.bottomAnchor constraintEqualToAnchor:c.contentView.bottomAnchor constant:-10],
      ]];
    }
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  // 0.1.118：段评气泡在 loginUi 里是 button「点击开关」(fqCycle 切
@@ -41740,6 +42209,7 @@ static NSString *WebCaptchaFixJS(void){
    [sw addTarget:self action:@selector(bubbleSwitchChanged:)
      forControlEvents:UIControlEventValueChanged];
    c.accessoryView=sw;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  if([type isEqualToString:@"toggle"]||[type isEqualToString:@"switch"]){
@@ -41755,6 +42225,7 @@ static NSString *WebCaptchaFixJS(void){
    [sw addTarget:self action:@selector(loginToggleChanged:)
      forControlEvents:UIControlEventValueChanged];
    c.accessoryView=sw;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  if([type isEqualToString:@"select"]){
@@ -41764,12 +42235,14 @@ static NSString *WebCaptchaFixJS(void){
   c.textLabel.text=name.length?name:@"选择";
   c.detailTextLabel.text=cur;
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  // button / 其他类型按按钮处理
  c.textLabel.text=name.length?name:@"执行";
  c.textLabel.textColor=UIColor.systemBlueColor;
  c.detailTextLabel.text=nil;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (CGFloat)tableView:(UITableView*)t heightForRowAtIndexPath:(NSIndexPath*)ip{
@@ -42250,6 +42723,7 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
    [sw addTarget:self action:@selector(switchChanged:)
      forControlEvents:UIControlEventValueChanged];
    c.accessoryView=sw;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  if([kind isEqualToString:@"type"]){
@@ -42267,6 +42741,7 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
    b.showsMenuAsPrimaryAction=YES;
    [b sizeToFit];
    c.accessoryView=b;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  UILabel*lab=[UILabel new];
@@ -42326,6 +42801,7 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
      [tf.bottomAnchor constraintEqualToAnchor:
        c.contentView.bottomAnchor constant:-6]]];
  }
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)setSourceTypeValue:(NSInteger)t{
@@ -42512,8 +42988,8 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
  // 非选择时整条隐藏,不留背景条。
  _bottomBar=[UIView new];
  _bottomBar.hidden=YES;
- _bottomBar.backgroundColor=AppThemeCardColor(); // 1.6.54 系统卡片色
  _bottomBar.translatesAutoresizingMaskIntoConstraints=NO;
+ AppThemeApplyGlassToView(_bottomBar,0); // 1.8.58
  [self.view addSubview:_bottomBar];
  _batchBar=[UIView new];
  _batchBar.hidden=YES;
@@ -43345,6 +43821,7 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
    c.accessoryView=sw;
    c.accessoryType=UITableViewCellAccessoryNone;
  }
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)sourceSwitchChanged:(UISwitch*)sw{
@@ -43487,13 +43964,13 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
  sw.on=[[NSUserDefaults standardUserDefaults] boolForKey:@"liuyue.preciseSearch"];
  [sw addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
  c.accessoryView=sw;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)toggled:(UISwitch*)sw{
  [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:@"liuyue.preciseSearch"];
 }
 @end
-
 
 static void PushMineSetting(UIViewController*from,NSString*ident);
 
@@ -45327,6 +45804,7 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
    c.detailTextLabel.text=@"填写名称和网址后即可打开浏览";
    c.imageView.image=[UIImage systemImageNamed:@"plus.circle"];
    c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
   }
   NSDictionary*e=entries[ip.row];
@@ -45339,6 +45817,7 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
   c.accessoryType=[S(e[@"id"]) isEqualToString:cur]
    ?UITableViewCellAccessoryCheckmark
    :UITableViewCellAccessoryDisclosureIndicator;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"task"]?:
@@ -45351,6 +45830,7 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
   c.imageView.image=[UIImage systemImageNamed:@"arrow.down.circle"];
   c.accessoryType=UITableViewCellAccessoryNone;
   [[c.contentView viewWithTag:15801] removeFromSuperview];
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  NSDictionary*task=tasks[ip.row];
@@ -45405,6 +45885,7 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
   bar.hidden=NO;
   bar.progress=(float)[task[@"progress"] doubleValue];
  }else if(bar)bar.hidden=YES;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)openEntry:(NSDictionary*)entry{
@@ -45930,6 +46411,7 @@ static BOOL TabBarShowLabels(void){
  if(ip.section==1){
   c.textLabel.text=@"恢复默认顺序";c.detailTextLabel.text=nil;
   c.textLabel.textColor=self.view.tintColor;c.imageView.image=nil;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   c.accessoryType=UITableViewCellAccessoryNone;return c;
  }
  NSString*ident=_order[ip.row];
@@ -45943,6 +46425,7 @@ static BOOL TabBarShowLabels(void){
  UISwitch*sw=[UISwitch new];sw.on=!hidden;sw.enabled=!locked;sw.tag=ip.row;
  [sw addTarget:self action:@selector(toggleHidden:) forControlEvents:UIControlEventValueChanged];
  c.accessoryView=sw;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)toggleHidden:(UISwitch*)sw{
@@ -45987,6 +46470,7 @@ static BOOL TabBarShowLabels(void){
  NSString*ident=[self visibleIds][ip.row];
  c.textLabel.text=TabBarTitleForId(ident);
  c.accessoryType=[ident isEqualToString:TabBarHome()]?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -46045,6 +46529,7 @@ static BOOL TabBarShowLabels(void){
    [sw addTarget:self action:@selector(toggleSwipe:) forControlEvents:UIControlEventValueChanged];
    c.accessoryView=sw;c.selectionStyle=UITableViewCellSelectionStyleNone;break;}
  }
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)applyLive{
@@ -46384,6 +46869,7 @@ static NSString *StorageBreakdownText(void){
   }
   UISegmentedControl*seg=(UISegmentedControl*)[c.contentView viewWithTag:16603];
   seg.selectedSegmentIndex=AppAppearanceMode();
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"c"]?:[[UITableViewCell alloc]initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"c"];
@@ -46395,12 +46881,14 @@ static NSString *StorageBreakdownText(void){
   c.textLabel.text=@"数据管理";
   c.detailTextLabel.text=@"备份 · 导入 · 清理缓存";
   c.imageView.image=[UIImage systemImageNamed:@"externaldrive"];
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;return c;
  }
  if(ip.section==1&&ip.row==3){ // 1.8.36 GitHub链接行(关于版本号下)
   c.textLabel.text=@"GitHub";
   c.detailTextLabel.text=@"github.com/wudu88/duyue";
   c.imageView.image=[UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;return c;
  }
  if(ip.section==1){
@@ -46409,6 +46897,7 @@ static NSString *StorageBreakdownText(void){
   c.detailTextLabel.text=[NSString stringWithFormat:@"%@ (%@)",
    S(info[@"CFBundleShortVersionString"]),S(info[@"CFBundleVersion"])];
   c.imageView.image=[UIImage systemImageNamed:@"info.circle"];
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;return c;
  }
  switch(ip.row){
@@ -46438,6 +46927,7 @@ static NSString *StorageBreakdownText(void){
    [sw addTarget:self action:@selector(toggleSwipe:) forControlEvents:UIControlEventValueChanged];
    c.accessoryView=sw;break;}
  }
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)applyLive{
@@ -47027,6 +47517,7 @@ static NSString *TTSModelSizeText(NSString*path){
  }
  if([r[@"kind"] isEqualToString:@"engine"])
   c.textLabel.textColor=UIColor.labelColor;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;}
 - (void)refresh{ [self rebuild]; [self.tableView reloadData]; }
 - (void)alert:(NSString*)title message:(NSString*)msg{
@@ -47786,6 +48277,7 @@ static void BackupRestoreWebCookies(NSString*staging){
  }
  if(ip.section==0)c.imageView.image=nil;
  c.detailTextLabel.textColor=UIColor.secondaryLabelColor;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)optionChanged:(UISwitch*)sw{
@@ -48203,6 +48695,7 @@ static void BackupRestoreWebCookies(NSString*staging){
   c.detailTextLabel.text=@"在阅读页点书签添加后,这里按书名汇总";
   c.accessoryType=UITableViewCellAccessoryNone;
   c.selectionStyle=UITableViewCellSelectionStyleNone;
+  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
   return c;
  }
  NSDictionary*it=_sections[ip.section][@"items"][ip.row][@"item"];
@@ -48224,6 +48717,7 @@ static void BackupRestoreWebCookies(NSString*staging){
  c.detailTextLabel.textColor=UIColor.secondaryLabelColor;
  c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
  c.selectionStyle=UITableViewCellSelectionStyleDefault;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (BOOL)tableView:(UITableView*)t
@@ -48342,6 +48836,13 @@ static void BackupRestoreWebCookies(NSString*staging){
  BOOL _draftDarkCustom;
  NSData*_draftImageData; // 新选背景图(未确认不写文件)
  BOOL _draftImageRemoved;
+ CGFloat _draftImageOpacity; // 1.8.50 背景图透明度草稿
+ CGFloat _draftImageBlur; // 1.8.50 背景图模糊草稿
+ BOOL _draftCardGlass;
+ NSInteger _draftGlassStyle; // 1.8.54 0液态1毛玻璃
+ BOOL _draftCardSeparator; // 1.8.57 玻璃分割线
+ UIImage*_blurCacheImg; CGFloat _blurCacheRadius;
+ NSData*_blurCacheData;
  UIBarButtonItem*_confirmItem;
 }
 - (instancetype)init{
@@ -48351,6 +48852,11 @@ static void BackupRestoreWebCookies(NSString*staging){
   _draftBgHex=[AppThemeHex(@"liuyue.appTheme.bgHex") copy];
   _draftCardHex=[AppThemeHex(@"liuyue.appTheme.cardHex") copy];
   _draftDarkCustom=AppThemeDarkCustom();
+  _draftImageOpacity=AppThemeImageOpacity();
+  _draftImageBlur=AppThemeImageBlur();
+  _draftCardGlass=AppThemeCardGlass();
+  _draftGlassStyle=AppThemeGlassStyle();
+  _draftCardSeparator=AppThemeCardSeparator();
  }
  return self;
 }
@@ -48363,6 +48869,34 @@ static void BackupRestoreWebCookies(NSString*staging){
   return [UIImage imageWithData:_draftImageData];
  return [UIImage imageWithContentsOfFile:AppThemeImagePath()];
 }
+- (UIImage*)draftPreviewImage{
+ UIImage*img=[self draftImage];
+ if(!img||_draftImageBlur<0.5)return img;
+ CGFloat r=round(_draftImageBlur);
+ if(_blurCacheImg&&fabs(_blurCacheRadius-r)<0.01&&
+    _blurCacheData==_draftImageData)return _blurCacheImg;
+ _blurCacheImg=AppThemeBlurredImage(img,r);
+ _blurCacheRadius=r; _blurCacheData=_draftImageData;
+ return _blurCacheImg;
+}
+- (void)imageSliderChanged:(UISlider*)sl{
+ // 1.8.54 模糊吸附整档,拖动/截图误触不漂移数值
+ if(sl.tag!=7721)sl.value=llround(sl.value);
+ if(sl.tag==7721)_draftImageOpacity=sl.value;
+ else _draftImageBlur=sl.value;
+ _confirmItem.enabled=[self isDirty];
+ // 只刷预览行+数值,不整表reload免打断拖动
+ [self.tableView reloadRowsAtIndexPaths:@[
+   [NSIndexPath indexPathForRow:0 inSection:0]]
+   withRowAnimation:UITableViewRowAnimationNone];
+ UIView*sv=sl;
+ while(sv&&![sv isKindOfClass:UITableViewCell.class])sv=sv.superview;
+ UITableViewCell*c=(UITableViewCell*)sv;
+ if(c)
+  c.detailTextLabel.text=sl.tag==7721?
+   [NSString stringWithFormat:@"%d%%",(int)llround(sl.value*100)]:
+   [NSString stringWithFormat:@"%d",(int)llround(sl.value)];
+}
 - (BOOL)isDirty{
  if(_draftImageData)return YES;
  if(_draftImageRemoved&&AppThemeHasImage())return YES;
@@ -48372,6 +48906,19 @@ static void BackupRestoreWebCookies(NSString*staging){
     (_draftBgHex&&![_draftBgHex isEqualToString:bg]))return YES;
  if((_draftCardHex==nil)!=(card==nil)||
     (_draftCardHex&&![_draftCardHex isEqualToString:card]))return YES;
+ if(fabs(_draftImageOpacity-AppThemeImageOpacity())>0.001)return YES;
+ if(fabs(_draftImageBlur-AppThemeImageBlur())>0.01)return YES;
+ // 1.8.60 已保存值单一真相:草稿覆盖生效时
+ // AppThemeCardGlass/GlassStyle/CardSeparator 返回草稿值,
+ // isDirty 拿草稿比草稿恒等,confirmTheme 被静默挡回,
+ // 分割线(及玻璃/样式)单改永远保存不了。直读已保存值。
+ NSUserDefaults*saved=[NSUserDefaults standardUserDefaults];
+ if(_draftCardGlass!=[saved boolForKey:
+   @"liuyue.appTheme.cardGlass"])return YES;
+ if(_draftGlassStyle!=([saved integerForKey:
+   @"liuyue.appTheme.cardGlassStyle"]==1?1:0))return YES;
+ if(_draftCardSeparator!=[saved boolForKey:
+   @"liuyue.appTheme.cardSeparator"])return YES;
  return _draftDarkCustom!=AppThemeDarkCustom();
 }
 - (UIColor*)draftBgColor{
@@ -48401,14 +48948,30 @@ static void BackupRestoreWebCookies(NSString*staging){
  UIColor*c=HexColor(_draftCardHex);
  return dark?AppThemeDarken(c,0.35):c;
 }
+- (void)applyDraftOverrides{
+ AppThemeDraftGlass=_draftCardGlass?1:0;
+ AppThemeDraftGlassStyle=_draftGlassStyle;
+ AppThemeDraftSeparator=_draftCardSeparator?1:0;
+ AppThemeDraftCardHex=_draftCardHex;
+ AppThemeDraftActive=YES;
+}
+- (void)clearDraftOverrides{
+ AppThemeDraftGlass=-1; AppThemeDraftGlassStyle=-1;
+ AppThemeDraftSeparator=-1; AppThemeDraftCardHex=nil;
+ AppThemeDraftActive=NO;
+}
 - (void)refreshDraft{
+ [self clearDraftOverrides];
  _confirmItem.enabled=[self isDirty];
+ [self applyDraftOverrides];
  [self.tableView reloadData];
+ AppThemeReconcileAll();
 }
 - (void)viewDidLoad{ [super viewDidLoad];
  self.title=@"主题设置";
  self.navigationItem.largeTitleDisplayMode=
    UINavigationItemLargeTitleDisplayModeNever;
+ [self applyDraftOverrides]; // 1.8.58 预览统一入口
  self.tableView.backgroundColor=AppThemeBgColor();
  // 1.7.34 确认按钮:系统 bar button,有草稿改动才可点
  _confirmItem=[[UIBarButtonItem alloc]initWithTitle:@"确认"
@@ -48429,6 +48992,16 @@ static void BackupRestoreWebCookies(NSString*staging){
  else[ud removeObjectForKey:@"liuyue.appTheme.cardHex"];
  [ud setBool:_draftDarkCustom
    forKey:@"liuyue.appTheme.darkCustom"];
+ [ud setDouble:_draftImageOpacity
+   forKey:@"liuyue.appTheme.imageOpacity"];
+ [ud setDouble:_draftImageBlur
+   forKey:@"liuyue.appTheme.imageBlur"];
+ [ud setBool:_draftCardGlass forKey:@"liuyue.appTheme.cardGlass"];
+ [ud setInteger:_draftGlassStyle
+   forKey:@"liuyue.appTheme.cardGlassStyle"];
+ [ud setBool:_draftCardSeparator
+   forKey:@"liuyue.appTheme.cardSeparator"];
+ [self clearDraftOverrides];
  if(_draftImageData)
   [_draftImageData writeToFile:AppThemeImagePath()
     atomically:YES];
@@ -48472,12 +49045,14 @@ static void BackupRestoreWebCookies(NSString*staging){
 - (NSInteger)tableView:(UITableView*)t
   numberOfRowsInSection:(NSInteger)s{
  if(s==0)return 1;
- if(s==1)return [self hasDraftImage]?4:3;
+ if(s==1)return [self hasDraftImage]?9:6; // 1.8.57 +分割线行
  return 2;
 }
 - (CGFloat)tableView:(UITableView*)t
   heightForRowAtIndexPath:(NSIndexPath*)ip{
- return ip.section==0?104:UITableViewAutomaticDimension;
+ if(ip.section==0)return 104;
+ if(ip.section==1&&(ip.row==6||ip.row==7))return 64; // 1.8.51 滑杆行定高
+ return UITableViewAutomaticDimension;
 }
 - (UIView*)colorDot:(UIColor*)c{
  UIView*v=[[UIView alloc]initWithFrame:CGRectMake(0,0,28,28)];
@@ -48520,7 +49095,8 @@ static void BackupRestoreWebCookies(NSString*staging){
      c.contentView.bottomAnchor constant:-12]]];
   if([self hasDraftImage]){
    UIImageView*iv=[[UIImageView alloc]
-     initWithImage:[self draftImage]];
+     initWithImage:[self draftPreviewImage]];
+   iv.alpha=_draftImageOpacity; // 1.8.50 预览实时透明度
    iv.contentMode=UIViewContentModeScaleAspectFill;
    iv.clipsToBounds=YES;
    iv.translatesAutoresizingMaskIntoConstraints=NO;
@@ -48532,10 +49108,10 @@ static void BackupRestoreWebCookies(NSString*staging){
     [iv.bottomAnchor constraintEqualToAnchor:box.bottomAnchor]]];
    BOOL dark=self.traitCollection.userInterfaceStyle==
      UIUserInterfaceStyleDark;
-   if(dark&&_draftDarkCustom){
+   if(dark){
     UIView*shade=[UIView new];
     shade.backgroundColor=[UIColor.blackColor
-      colorWithAlphaComponent:0.55];
+      colorWithAlphaComponent:_draftDarkCustom?0.35:0.45]; // 1.8.54 同窗口层
     shade.translatesAutoresizingMaskIntoConstraints=NO;
     [box addSubview:shade];
     [NSLayoutConstraint activateConstraints:@[
@@ -48548,10 +49124,10 @@ static void BackupRestoreWebCookies(NSString*staging){
    box.backgroundColor=[self draftBgColor];
   }
   UIView*card=[UIView new];
-  card.backgroundColor=[self draftCardColor];
   card.layer.cornerRadius=10;
   card.translatesAutoresizingMaskIntoConstraints=NO;
   [box addSubview:card];
+  AppThemeApplyGlassToView(card,10); // 1.8.58 预览统一入口(草稿覆盖)
   UILabel*lab=[UILabel new];
   lab.text=@"卡片预览";
   lab.font=[UIFont systemFontOfSize:14
@@ -48569,6 +49145,7 @@ static void BackupRestoreWebCookies(NSString*staging){
    [lab.leadingAnchor constraintEqualToAnchor:card.leadingAnchor
      constant:14],
    [lab.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]]];
+  AppThemeApplyCardCell(c,t); [self applyDraftSeparator:t];
   return c;
  }
  if(ip.section==1){
@@ -48583,22 +49160,87 @@ static void BackupRestoreWebCookies(NSString*staging){
        resolvedColorWithTraitCollection:self.traitCollection]];
   }else if(ip.row==1){
    c.textLabel.text=@"卡片色";
-   c.detailTextLabel.text=_draftCardHex?:@"系统默认";
+   c.detailTextLabel.text=_draftCardGlass?(_draftGlassStyle==1?@"毛玻璃":@"液态玻璃"):(_draftCardHex?:@"系统默认");
    c.accessoryView=[self colorDot:_draftCardHex?
      HexColor(_draftCardHex):
      [UIColor.secondarySystemGroupedBackgroundColor
        resolvedColorWithTraitCollection:self.traitCollection]];
   }else if(ip.row==2){
+   c.textLabel.text=@"卡片玻璃";
+   c.detailTextLabel.text=_draftGlassStyle==1?@"毛玻璃材质,透出背景图,与卡片色互斥":@"液态玻璃材质,透出背景图,与卡片色互斥";
+   c.accessoryType=UITableViewCellAccessoryNone;
+   c.selectionStyle=UITableViewCellSelectionStyleNone;
+   UISwitch*sw=[UISwitch new]; sw.on=_draftCardGlass;
+   [sw addTarget:self action:@selector(cardGlassChanged:) forControlEvents:UIControlEventValueChanged];
+   c.accessoryView=sw;
+  }else if(ip.row==3){
+   c.textLabel.text=@"玻璃样式";
+   c.detailTextLabel.text=_draftGlassStyle==1?
+     @"毛玻璃:磨砂柔和":@"液态:清透边缘高光";
+   c.accessoryType=UITableViewCellAccessoryNone;
+   c.selectionStyle=UITableViewCellSelectionStyleNone;
+   UISegmentedControl*seg=[[UISegmentedControl alloc]
+     initWithItems:@[@"液态",@"毛玻璃"]];
+   seg.selectedSegmentIndex=_draftGlassStyle;
+   seg.enabled=_draftCardGlass;
+   [seg addTarget:self action:@selector(glassStyleChanged:)
+     forControlEvents:UIControlEventValueChanged];
+   c.accessoryView=seg;
+  }else if(ip.row==4){
+   c.textLabel.text=@"卡片分割线";
+   c.detailTextLabel.text=_draftCardSeparator?
+     @"玻璃卡行间显示淡内缩线":@"玻璃卡隐藏分割线";
+   c.accessoryType=UITableViewCellAccessoryNone;
+   c.selectionStyle=UITableViewCellSelectionStyleNone;
+   UISwitch*sw=[UISwitch new]; sw.on=_draftCardSeparator;
+   sw.enabled=_draftCardGlass;
+   [sw addTarget:self action:@selector(cardSeparatorChanged:)
+     forControlEvents:UIControlEventValueChanged];
+   c.accessoryView=sw;
+  }else if(ip.row==5){
    c.textLabel.text=@"背景图片";
    c.detailTextLabel.text=[self hasDraftImage]?
      @"已设置,点按更换":@"从相册选择";
    c.imageView.image=[UIImage systemImageNamed:@"photo"];
+  }else if(ip.row==6||ip.row==7){
+   // 1.8.50 背景图透明度/模糊滑杆(草稿,确认才保存)
+   BOOL op=ip.row==6;
+   c.textLabel.text=op?@"图片透明度":@"图片模糊";
+   c.detailTextLabel.text=op?
+     [NSString stringWithFormat:@"%d%%",
+       (int)llround(_draftImageOpacity*100)]:
+     [NSString stringWithFormat:@"%d",
+       (int)llround(_draftImageBlur)];
+   c.accessoryType=UITableViewCellAccessoryNone;
+   c.selectionStyle=UITableViewCellSelectionStyleNone;
+   UISlider*sl=[UISlider new]; sl.tag=op?7721:7722;
+   sl.minimumValue=op?0.1:0; sl.maximumValue=op?1:30;
+   sl.value=op?_draftImageOpacity:_draftImageBlur;
+   [sl addTarget:self action:@selector(imageSliderChanged:)
+     forControlEvents:UIControlEventValueChanged];
+   sl.translatesAutoresizingMaskIntoConstraints=NO;
+   UIView*wrap=[UIView new]; wrap.tag=7720;
+   wrap.translatesAutoresizingMaskIntoConstraints=NO; // 1.8.51 缺此行wrap frame为零滑杆错位
+   [wrap addSubview:sl];
+   [c.contentView addSubview:wrap];
+   [NSLayoutConstraint activateConstraints:@[
+    [wrap.leadingAnchor constraintEqualToAnchor:
+      c.contentView.leadingAnchor constant:150],
+    [wrap.trailingAnchor constraintEqualToAnchor:
+      c.contentView.trailingAnchor constant:-16],
+    [wrap.centerYAnchor constraintEqualToAnchor:
+      c.contentView.centerYAnchor],
+    [wrap.heightAnchor constraintEqualToConstant:44],
+    [sl.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor],
+    [sl.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor],
+    [sl.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor]]];
   }else{
    c.textLabel.text=@"移除背景图片";
    c.textLabel.textColor=UIColor.systemRedColor;
    c.detailTextLabel.text=nil;
    c.accessoryType=UITableViewCellAccessoryNone;
   }
+  AppThemeApplyCardCell(c,t); [self applyDraftSeparator:t];
   return c;
  }
  if(ip.row==0){
@@ -48617,11 +49259,49 @@ static void BackupRestoreWebCookies(NSString*staging){
   c.detailTextLabel.text=@"清除背景色、卡片色与背景图片";
   c.accessoryType=UITableViewCellAccessoryNone;
  }
+ AppThemeApplyCardCell(c,t); [self applyDraftSeparator:t];
  return c;
 }
 - (void)darkCustomChanged:(UISwitch*)sw{
+ // 1.8.54 开关单一真相:此前只改草稿,开关显示开但实际
+ // 生效判定读已保存值(关),夜间页面仍系统黑底盖图,
+ // 预览却有图,状态与生效不一致。开关即时写盘并重装
+ // 背景层,显示=生效;其余主题项仍草稿确认制。
  _draftDarkCustom=sw.on;
+ [[NSUserDefaults standardUserDefaults] setBool:sw.on
+   forKey:@"liuyue.appTheme.darkCustom"];
+ self.tableView.backgroundColor=AppThemeBgColor();
+ AppThemeInstallBackground(self.view.window);
  [self refreshDraft];
+}
+- (void)cardGlassChanged:(UISwitch*)sw{
+ _draftCardGlass=sw.on;
+ if(sw.on)_draftCardHex=nil;
+ [self refreshDraft];
+}
+- (void)glassStyleChanged:(UISegmentedControl*)seg{
+ _draftGlassStyle=seg.selectedSegmentIndex==1?1:0;
+ [self refreshDraft]; // 预览实时,确认才保存
+}
+- (void)cardSeparatorChanged:(UISwitch*)sw{
+ _draftCardSeparator=sw.on;
+ [self refreshDraft]; // 预览实时,确认才保存
+}
+// 1.8.57 主题页按草稿预览分割线(确认前不写盘):玻璃恒关
+// 系统线(系统线会在卡片顶部/底部也画线),草稿值覆盖给
+// 整卡玻璃自绘行间线,首尾无线。
+- (void)applyDraftSeparator:(UITableView*)t{
+ if(_draftCardGlass)
+  t.separatorStyle=UITableViewCellSeparatorStyleNone;
+ else{
+  t.separatorStyle=UITableViewCellSeparatorStyleSingleLine;
+  t.separatorColor=nil;
+ }
+}
+- (void)viewWillDisappear:(BOOL)animated{
+ [super viewWillDisappear:animated];
+ [self clearDraftOverrides]; // 未确认离开丢弃草稿预览
+ AppThemeReconcileAll();
 }
 // 1.7.35 选色页只留一个×:右栏系统×(透明热区盖住它
 // 合并行为,视觉只有一个×),已选色点×取消选色留页、
@@ -48812,7 +49492,7 @@ static void BackupRestoreWebCookies(NSString*staging){
  _pickConfirmed=YES;
  if(hex&&_pickingKey){
   if([_pickingKey hasSuffix:@"bgHex"])_draftBgHex=[hex copy];
-  else _draftCardHex=[hex copy];
+  else{_draftCardHex=[hex copy]; _draftCardGlass=NO;}
  }
  [self clearPickState];
  [pc dismissViewControllerAnimated:YES completion:nil];
@@ -48851,7 +49531,7 @@ static void BackupRestoreWebCookies(NSString*staging){
   [self presentViewController:pc animated:YES completion:^{
    [ws installPickerButtons:pc];
   }];
- }else if(ip.section==1&&ip.row==2){
+ }else if(ip.section==1&&ip.row==5){
   PHPickerConfiguration*cfg=
     [[PHPickerConfiguration alloc]init];
   cfg.selectionLimit=1;
@@ -48860,12 +49540,13 @@ static void BackupRestoreWebCookies(NSString*staging){
     initWithConfiguration:cfg];
   pc.delegate=self;
   [self presentViewController:pc animated:YES completion:nil];
- }else if(ip.section==1&&ip.row==3){
+ }else if(ip.section==1&&ip.row==8){
   _draftImageData=nil; _draftImageRemoved=YES;
   [self refreshDraft];
  }else if(ip.section==2&&ip.row==1){
   _draftBgHex=nil; _draftCardHex=nil;
   _draftImageData=nil; _draftImageRemoved=YES;
+  _draftImageOpacity=1; _draftImageBlur=0; _draftCardGlass=NO; _draftGlassStyle=0; _draftCardSeparator=NO;
   [self refreshDraft];
  }
 }
@@ -49143,8 +49824,7 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
  NSDictionary*r=[self recentBook];
  NSDictionary*pr=r?BestProgressForRecord(r):nil;
- return [NSString stringWithFormat:@"%lu|%ld|%ld|%lu|%@|%@|%@|%d",
-  (unsigned long)[Engine shared].sources.count,
+ return [NSString stringWithFormat:@"%ld|%ld|%lu|%@|%@|%@|%d",
   (long)[ud integerForKey:@"liuyue.readMinutesToday"],
   (long)[ud integerForKey:@"liuyue.readMinutesWeek"],
   (unsigned long)([ud arrayForKey:@"bookRecords"]?:@[]).count,
@@ -49210,8 +49890,8 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
  // 1.7.28 insetGrouped系统卡:不再手绘圆角框,cell本体即卡,
  // 卡色走AppThemeCardColor(自定义跟随);快捷入口节按钮自理
  // 点按不整行高亮,资料/继续阅读同设置行选中高亮
- c.selectionStyle=ip.section==1?UITableViewCellSelectionStyleDefault
-   :UITableViewCellSelectionStyleNone;
+ c.selectionStyle=ip.section==2?UITableViewCellSelectionStyleNone
+   :UITableViewCellSelectionStyleDefault;
  c.accessoryType=UITableViewCellAccessoryNone;
  c.backgroundColor=AppThemeCardColor();
  c.contentView.backgroundColor=UIColor.clearColor;
@@ -49339,6 +50019,7 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
    [grid.topAnchor constraintEqualToAnchor:cv.topAnchor constant:12],
    [grid.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-12]]];
  }
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)shortcutTap:(UIButton*)b{
@@ -49353,7 +50034,8 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
  [t deselectRowAtIndexPath:ip animated:YES];
- if(ip.section==1){NSDictionary*r=[self recentBook];
+ if(ip.section==0)PushMineSetting(self,@"account");
+ else if(ip.section==1){NSDictionary*r=[self recentBook];
   if(r)[self.navigationController pushViewController:DetailForRecord(r,NO) animated:YES];}
 }
 @end
@@ -49469,6 +50151,7 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
    c.textLabel.text=@"无本地结果"; c.detailTextLabel.text=@"换个关键词试试";
    c.imageView.image=nil; c.accessoryType=UITableViewCellAccessoryNone;
    c.selectionStyle=UITableViewCellSelectionStyleNone;
+   AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
    return c;
  }
  NSDictionary*item=_sections[ip.section][@"items"][ip.row];
@@ -49476,6 +50159,7 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
  c.imageView.image=[UIImage systemImageNamed:item[@"icon"]];
  c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
  c.selectionStyle=UITableViewCellSelectionStyleDefault;
+ AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -50252,7 +50936,7 @@ static void SyncBackgroundSnapshotColors(UIWindow*w,BOOL resign){
     if(b&&[b getRed:NULL green:NULL blue:NULL alpha:&a]&&a>0.99){
      tbg=b; break; }
     if(b&&[b getWhite:NULL alpha:&a]&&a>0.99){ tbg=b; break; } }
-   w.backgroundColor=tbg?:AppThemeBgColor();
+   w.backgroundColor=tbg?:(AppThemeHasImage()?AppThemeWindowBgColor():AppThemeBgColor()); // 1.8.54 有图恒不透明底,防截图/前后台闪暗
   }
   root.view.backgroundColor=UIColor.clearColor;
   if([root isKindOfClass:UITabBarController.class]){
@@ -50284,7 +50968,7 @@ static void SyncBackgroundSnapshotColors(UIWindow*w,BOOL resign){
    bg=b; break; }
   if(b&&[b getWhite:NULL alpha:&a]&&a>0.99){ bg=b; break; }
  }
- if(!bg)bg=AppThemeBgColor();
+ if(!bg)bg=AppThemeHasImage()?AppThemeWindowBgColor():AppThemeBgColor();
  // 1.4.8 切后台白/黑块根因:此前把tab/nav容器与tabBar本身刷实色
  // (兜底systemBackground浅白深黑),压在系统玻璃底栏后成块。
  // 只同步窗口底色,容器/tabBar保持透明让系统玻璃自己合成。
