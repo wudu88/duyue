@@ -29,7 +29,7 @@
 
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.8.60 正式版探针关(代码保留)
+#define YUEDU_DEBUG_PROBE 0 // 1.8.70 正式版探针关(代码保留)
 // 1.7.63 源 JS startBrowser(html) 自带播放页计数:播放页取流
 // 前后对比,源已弹解密页时不再叠 AVPlayer 播加密直链
 static volatile int gStartBrowserHTMLCount=0;
@@ -246,7 +246,7 @@ static void CrashLogInstall(void){
      CrashLogMemMB(),gLastReaderState?:@"(none)"]);
    }];
   CrashLogWrite([NSString stringWithFormat:
-   @"session-start version=1.8.60 build=710 ios=%@ prevCrash=%d state=foreground",
+   @"session-start version=1.8.70 build=720 ios=%@ prevCrash=%d state=foreground",
    UIDevice.currentDevice.systemVersion,gPrevCrashDetected]);
  }@catch(NSException*e){}
 }
@@ -652,6 +652,11 @@ static void YueDuRequestOrientationMask(UIInterfaceOrientationMask mask){
  UIViewController*top=self.topViewController;
  // 阅读页右滑翻上一页；类名判定避免此处前向声明整个 ReaderVC
  if([top isKindOfClass:NSClassFromString(@"ReaderVC")])return NO;
+ // 1.8.68 播放页去掉全局返回:全屏右滑会抢进度条右拖快进
+ // (探针:slider 176,390,348,32,右拖先触发pop)。只保留
+ // 左边缘24pt内系统式返回,按钮返回不受影响。
+ if([top isKindOfClass:NSClassFromString(@"VideoPlayVC")]&&
+    [g locationInView:g.view].x>24)return NO;
  // 仅明确的向右横滑才开始：竖向滚动/左滑不抢，列表滚动不受影响
  CGPoint t=[(UIPanGestureRecognizer*)g translationInView:g.view];
  return t.x>0&&fabs(t.x)>fabs(t.y);
@@ -2904,6 +2909,7 @@ JSExportAs(putMemory, - (void)putMemory:(NSString*)k value:(NSString*)v);
 - (NSData*)fetchDataURLString:(NSString*)urlStr
     source:(NSDictionary*)src;
 - (void)reloadSources;
+- (void)clearFetchCache; // 1.8.65 登录后清请求缓存
 // 本地书源（导入/新建）：按 bookSourceUrl 去重覆盖，返回成功条数；
 // 保存后立即 reload，聚合搜索下一轮即包含新源。
 - (NSInteger)importLocalSources:(NSArray*)list;
@@ -2998,6 +3004,7 @@ static NSString *SourceLoginWebURL(NSDictionary*src);
 static void MarkLoginConfirmed(NSDictionary*src);
 static void MarkLoginExpired(NSDictionary*src);
 static void ClearLoginStateMarks(NSDictionary*src);
+static BOOL LoginRecentlySaved(NSDictionary*src); // 1.8.66
 static BOOL SourceCookieJarEnabled(NSDictionary*src){
  return !src[@"enabledCookieJar"]||[src[@"enabledCookieJar"] boolValue];
 }
@@ -3049,6 +3056,31 @@ static void StoreCookiesFromHeaders(NSDictionary*src,NSDictionary*fields,NSURL*u
  if(!src||!fields||!url)return;
  NSArray*cookies=[NSHTTPCookie cookiesWithResponseHeaderFields:fields forURL:url];
  StoreCookies(src,cookies);
+}
+// 1.8.65 打开登录页前把源 Jar Cookie 注回 WK 存储:会话 Cookie
+// 在 WK 存储里可能已丢,Jar 是持久真相,注回后站点认登录态。
+static void InjectJarCookiesToWebStore(NSDictionary*src,void(^done)(void)){
+ if(!src||!SourceCookieJarEnabled(src)){ if(done)done(); return; }
+ WKHTTPCookieStore*store=
+  [WKWebsiteDataStore defaultDataStore].httpCookieStore;
+ dispatch_group_t g=dispatch_group_create();
+ for(NSDictionary*e in LoadCookieJar(src)){
+  if(!S(e[@"value"]).length)continue;
+  NSMutableDictionary*props=[NSMutableDictionary dictionaryWithDictionary:@{
+   NSHTTPCookieName:S(e[@"name"]),NSHTTPCookieValue:S(e[@"value"]),
+   NSHTTPCookieDomain:S(e[@"domain"]).length?S(e[@"domain"])
+     :S([NSURL URLWithString:S(src[@"bookSourceUrl"])].host),
+   NSHTTPCookiePath:S(e[@"path"]).length?S(e[@"path"]):@"/"}];
+  double exp=[e[@"expires"] doubleValue];
+  // 1.8.67 会话 Cookie 注回 WK 时给持久过期:Jar 是持久真相,
+  // 无 expires 的会话 Cookie 在 WK 存储里易被丢,重开登录页认不出
+  props[NSHTTPCookieExpires]=[NSDate dateWithTimeIntervalSince1970:
+   exp>0?exp:[NSDate date].timeIntervalSince1970+86400*180];
+  NSHTTPCookie*c=[NSHTTPCookie cookieWithProperties:props];
+  if(c){ dispatch_group_enter(g);
+   [store setCookie:c completionHandler:^{dispatch_group_leave(g);}]; }
+ }
+ dispatch_group_notify(g,dispatch_get_main_queue(),^{ if(done)done(); });
 }
 static NSArray<NSDictionary*> *MatchingJarCookies(NSDictionary*src,NSURL*url){
  if(!src||!url||!SourceCookieJarEnabled(src))return @[];
@@ -3820,6 +3852,12 @@ static NSDictionary *MergeSourceUpdate(NSDictionary*builtin,
  NSMutableDictionary*m=[builtin mutableCopy];
  for(id k in synced){
   id v=synced[k];
+  // 1.8.61 登录字段以新源为准:新源显式带 loginUrl/loginUi/
+  // enabledCookieJar 时即使为空也覆盖旧值,登录状态按新源
+  // 重新判定(此前空字段保留旧值,加了登录页覆盖导入仍
+  // 显示免登录/无入口)。已保存 Cookie/凭据按 url 单独存,不动。
+  if([k isEqualToString:@"loginUrl"]||[k isEqualToString:@"loginUi"]||
+     [k isEqualToString:@"enabledCookieJar"]){ m[k]=v?:@""; continue; }
   if(SourceFieldEmpty(v))continue;
   if([v isKindOfClass:NSDictionary.class]&&
      [m[k] isKindOfClass:NSDictionary.class]&&
@@ -4328,6 +4366,26 @@ static NSString *LYPackagesScript(void){
     NSString*key=u;
     while([key hasSuffix:@"/"]&&key.length>8)
       key=[key substringToIndex:key.length-1];
+    // 1.8.63 同名同主域不同子域(m./www.)视为同一源覆盖:
+    // 此前 bookSourceUrl 变子域导入成第二个源,旧源仍显示
+    // 无需登录、覆盖不生效。
+    if(!pos[key]){
+     NSString*host=[NSURL URLWithString:u].host.lowercaseString;
+     NSArray*hp=[host componentsSeparatedByString:@"."];
+     NSString*root=hp.count>=2?[[hp subarrayWithRange:
+       NSMakeRange(hp.count-2,2)] componentsJoinedByString:@"."]:@"";
+     if(root.length)for(NSUInteger i=0;i<local.count;i++){
+      NSDictionary*ex=local[i];
+      if(![S(ex[@"bookSourceName"]) isEqualToString:
+            S(src[@"bookSourceName"])])continue;
+      NSString*eh=[NSURL URLWithString:
+        S(ex[@"bookSourceUrl"])].host.lowercaseString;
+      NSArray*ep=[eh componentsSeparatedByString:@"."];
+      NSString*er=ep.count>=2?[[ep subarrayWithRange:
+        NSMakeRange(ep.count-2,2)] componentsJoinedByString:@"."]:@"";
+      if([er isEqualToString:root]){ pos[key]=@(i); break; }
+     }
+    }
     NSDictionary*mergedSrc=src;
     if(pos[key]&&!replace)
       mergedSrc=MergeSourceUpdate(
@@ -4350,6 +4408,12 @@ static NSString *LYPackagesScript(void){
   NSData*d=[NSJSONSerialization dataWithJSONObject:local options:0 error:nil];
   if(!d||![d writeToFile:LocalSourcesPath() atomically:YES])return 0;
   _sources=nil;
+  // 1.8.61 导入覆盖后通知各页刷新源字典:发现页此前持旧字典
+  // (viewWillAppear 只查 url 存在),新源加的 loginUrl 不生效、
+  // 仍显示免登录无入口。通知在锁外发,避免观察者回读 sources 死锁。
+  dispatch_async(dispatch_get_main_queue(),^{
+   [[NSNotificationCenter defaultCenter]
+     postNotificationName:@"LiuYueSourcesImported" object:nil]; });
   return ok;
  }
 }
@@ -4698,7 +4762,7 @@ static NSString *LYPackagesScript(void){
   if([rj isKindOfClass:NSDictionary.class]){
    if([rj[@"__loginFail"] boolValue]){
     MarkLoginConfirmed(src);
-    if(SourceHasSavedLogin(src))MarkLoginExpired(src);
+    if(!SourceHasSavedLogin(src))MarkLoginExpired(src); // 1.8.67 强登录态不标过期
    }else if(rj[@"body"]){
     out=S(rj[@"body"]);
     if(rj[@"code"])code=[rj[@"code"] integerValue];
@@ -4716,7 +4780,7 @@ static NSString *LYPackagesScript(void){
  if([NSThread.currentThread.threadDictionary[@"liuyue.noLoginMark"] boolValue]){
  } else if(ResponseNeedsLogin(out,code,src)){
    MarkLoginConfirmed(src);
-   if(SourceHasSavedLogin(src))MarkLoginExpired(src);
+   if(!SourceHasSavedLogin(src))MarkLoginExpired(src); // 1.8.67 强登录态不标过期
  } else if(code>=200&&code<400&&out.length){
    ClearLoginStateMarks(src);
  }
@@ -4759,7 +4823,9 @@ static NSString *LYPackagesScript(void){
  if(cacheable){
    NSArray*waiters=nil;
    @synchronized(self){
-     if(out.length){
+     // 1.8.65 未登录/区域拦截响应不进缓存:登录后同URL必须重打,
+     // 否则发现页一直吃登录前的68字节拦截响应(酷播坐实)
+     if(out.length&&!ResponseNeedsLogin(out,code,src)){
        if(!self.urlCache)self.urlCache=[NSMutableDictionary dictionary];
        // 目录/正文体积大，条数上限放宽但仍防无限涨（预取会多占几条）
        if(self.urlCache.count>120)[self.urlCache removeAllObjects];
@@ -4779,6 +4845,9 @@ static NSString *LYPackagesScript(void){
  return out;
 }
 
+- (void)clearFetchCache{
+ @synchronized(self){ [self.urlCache removeAllObjects]; }
+}
 // 1.7.39 java.connect/post/head:走同一请求层(loginHeader/cookie jar/
 // 限流都生效),但不重试、不吃缓存,返回状态码/头/最终地址。
 - (id)fetchResponse:(NSString*)urlStr method:(NSString*)method
@@ -5751,6 +5820,12 @@ static NSInteger SourceLoginLevel(NSDictionary*src){
  NSString*lu=S(src[@"loginUrl"]);
  NSArray*items=LoginUIItems(src);
  if(!lu.length&&!items.count){
+   // 1.8.63 旧字典无 loginUrl 但注释明说区域必须登录(酷播
+   // v0.2 存量):判需登录给入口,登录页回退源站地址打开,
+   // 不再显示无需登录。覆盖导入新版后 loginUrl 本身判定。
+   NSString*cm=S(src[@"bookSourceComment"]);
+   if([cm containsString:@"必须登录"]||[cm containsString:@"需要登录"])
+    return 2;
    // 书源自述免登录（如 QQ 阅读「免登录版」，jsLib 里的 X-Reader-Token 只是
    // 可选 token，有就带、没有照样读）绝不能判需登录。之前扫 jsLib 提到
    // token 请求头就判 2，QQ 被误报、目录为空时弹「需要登录」。
@@ -5817,7 +5892,8 @@ static BOOL StrongLoginCookieName(NSString*ln){
    @"access_token",@"refresh_token",@"id_token",@"jwt",@"remember_token",
    @"login_token",@"user_token",@"member_token",@"token"]];
  if([strong containsObject:ln])return YES;
- return [ln hasSuffix:@"_auth_token"]||[ln hasSuffix:@"_access_token"];
+ return [ln hasSuffix:@"_auth_token"]||[ln hasSuffix:@"_access_token"]||
+   [ln containsString:@"userinfo"]||[ln containsString:@"user_info"]; // 1.8.65 酷播 iyfUserInfo
 }
 static NSString *TrimmedCredential(NSString*v){
  NSString*t=[S(v) stringByTrimmingCharactersInSet:
@@ -5897,8 +5973,19 @@ static NSString *LoginSavedConfirmedKey(NSDictionary*src){
    S(src[@"bookSourceUrl"])];
 }
 static void MarkLoginSavedConfirmed(NSDictionary*src){
- [[NSUserDefaults standardUserDefaults] setBool:YES
-   forKey:LoginSavedConfirmedKey(src)];
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ [ud setBool:YES forKey:LoginSavedConfirmedKey(src)];
+ // 1.8.66 记录保存时刻:刚登录完接口仍回区域拦截(必须登录)
+ // 不等于过期,过期判定要看保存时间(单一真相)
+ [ud setDouble:[NSDate date].timeIntervalSince1970
+   forKey:[NSString stringWithFormat:@"loginSavedAt_%@",
+     S(src[@"bookSourceUrl"])]];
+}
+static BOOL LoginRecentlySaved(NSDictionary*src){
+ double t=[[NSUserDefaults standardUserDefaults] doubleForKey:
+   [NSString stringWithFormat:@"loginSavedAt_%@",
+     S(src[@"bookSourceUrl"])]];
+ return t>0&&[NSDate date].timeIntervalSince1970-t<1800;
 }
 static BOOL SourceHasSavedLogin(NSDictionary*src){
  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
@@ -5918,7 +6005,8 @@ static BOOL SourceHasSavedLogin(NSDictionary*src){
        NSString*lk=S(k).lowercaseString;
        if((([lk containsString:@"token"]&&!GuestCredentialName(lk))||
            [lk containsString:@"auth"]||[lk containsString:@"cookie"]||
-           [lk containsString:@"session"]||[lk containsString:@"authorization"])&&
+           [lk containsString:@"session"]||[lk containsString:@"authorization"]||
+           [lk containsString:@"userinfo"]||[lk containsString:@"user_info"])&&
           PlausibleCredentialValue(S(j[k]),8))return YES;
      }
    }else{
@@ -5985,8 +6073,10 @@ static void ClearLoginStateMarks(NSDictionary*src){
 static NSString *SourceLoginStatusText(NSDictionary*src){
  NSInteger lv=SourceLoginLevel(src);
  if(lv==0)return @"免登录";
- if(LoginExpired(src))return @"登录已过期";
+ // 1.8.67 有强保存登录态就是已登录:区域拦截(必须登录)不等于
+ // 过期,不再看30分钟窗口,过期标记不盖过强登录态
  if(SourceHasSavedLogin(src))return @"已登录";
+ if(LoginExpired(src))return @"登录已过期";
  return lv==2?@"需登录":@"可登录";
 }
 // 0.1.137：锁图标按真实登录状态——真已登录（有保存态且未过期）
@@ -5994,7 +6084,7 @@ static NSString *SourceLoginStatusText(NSDictionary*src){
 // 写死 lock、登录页只看有没有保存态（过期也开锁），与文字对不上。
 static BOOL SourceIsLoggedIn(NSDictionary*src){
  return SourceLoginLevel(src)>0&&SourceHasSavedLogin(src)&&
-        !LoginExpired(src);
+        (!LoginExpired(src)||LoginRecentlySaved(src));
 }
 static NSString *SourceLoginLockImageName(NSDictionary*src){
  return SourceIsLoggedIn(src)?@"lock.open":@"lock";
@@ -6189,7 +6279,7 @@ static BOOL ResponseNeedsLogin(NSString*content,NSInteger status,NSDictionary*sr
  if(status==401)return YES;
  NSString*t=S(content);
  NSString*lt=t.lowercaseString;
- for(NSString*pat in @[@"请先登录",@"请登录",@"需要登录",@"需登录",@"未登录",
+ for(NSString*pat in @[@"请先登录",@"请登录",@"必须登录",@"需要登录",@"需登录",@"未登录",
       @"登录后查看",@"登录后播放",@"登录后阅读",@"登录已过期",@"登录失效",
       @"token已过期",@"token失效",@"token无效",@"invalid token",@"token expired",
       @"login required",@"please login",@"please log in",@"unauthorized",
@@ -6410,7 +6500,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
  // UISearchBar整层,玻璃内直接放无边框UITextField,只剩一框。
  UITextField*sb=[[UITextField alloc]initWithFrame:CGRectZero];
  sb.delegate=self;
- sb.placeholder=@"搜章号/章名";
+ sb.placeholder=self.isVideo?@"搜集数":@"搜章号/章名"; // 1.8.69 按类型区分
  sb.borderStyle=UITextBorderStyleNone;
  sb.backgroundColor=UIColor.clearColor;
  sb.font=[UIFont systemFontOfSize:17];
@@ -6460,20 +6550,22 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
   NSDictionary*th=ReaderThemes();
   NSInteger ti=[ReaderSettings()[@"theme"] integerValue];
   UIColor*fg=HexColor(th[@"fg"][ti]);
-  self.tableView.separatorColor=[fg colorWithAlphaComponent:0.16];
-  self.overrideUserInterfaceStyle=ti==1
+  self.tableView.separatorColor=[(self.isVideo?UIColor.labelColor:fg) colorWithAlphaComponent:0.16];
+  if(!self.isVideo)self.overrideUserInterfaceStyle=ti==1
     ?UIUserInterfaceStyleDark:UIUserInterfaceStyleLight;
-  sb.tintColor=fg;
-  sb.textColor=fg;
+  // 1.8.69 视频选集系统毛玻璃:文字随系统,不套阅读主题色
+  UIColor*sfg=self.isVideo?UIColor.labelColor:fg;
+  sb.tintColor=sfg;
+  sb.textColor=sfg;
   sb.attributedPlaceholder=[[NSAttributedString alloc]
-   initWithString:@"搜章号/章名" attributes:@{
-    NSForegroundColorAttributeName:[fg colorWithAlphaComponent:0.5]}];
-  sb.leftView.tintColor=[fg colorWithAlphaComponent:0.6];
-  [cancel setTitleColor:fg forState:UIControlStateNormal];
+   initWithString:(self.isVideo?@"搜集数":@"搜章号/章名") attributes:@{
+    NSForegroundColorAttributeName:[sfg colorWithAlphaComponent:0.5]}];
+  sb.leftView.tintColor=[sfg colorWithAlphaComponent:0.6];
+  [cancel setTitleColor:sfg forState:UIControlStateNormal];
   self.searchFloat.overrideUserInterfaceStyle=
    self.overrideUserInterfaceStyle;
   self.searchFloat.layer.borderColor=
-   [[fg colorWithAlphaComponent:0.20] CGColor];
+   [[sfg colorWithAlphaComponent:0.20] CGColor];
  }
  // 目录页预取将读章节正文（进度章优先，否则首章），点进去直接吃缓存
  if(!self.isVideo&&self.source&&self.chapters.count){
@@ -6601,7 +6693,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
   // 0.1.103：跟随阅读主题色，17pt 保证可读；选中章加粗+底色
   NSDictionary*th=ReaderThemes();
   NSInteger ti=[ReaderSettings()[@"theme"] integerValue];
-  UIColor*fg=HexColor(th[@"fg"][ti]);
+  UIColor*fg=self.isVideo?UIColor.labelColor:HexColor(th[@"fg"][ti]); // 1.8.69 选集随系统
   BOOL cur=(idx==self.progressIndex);
   c.backgroundColor=cur?[fg colorWithAlphaComponent:0.16]:UIColor.clearColor;
   c.contentView.backgroundColor=UIColor.clearColor;
@@ -6657,8 +6749,9 @@ static TocDrawerVC *gTocDrawer=nil; // 挂窗口期间强持有，关闭释放
  NSDictionary*th=ReaderThemes();
  NSInteger ti=[ReaderSettings()[@"theme"] integerValue];
  UIColor*bg=HexColor(th[@"bg"][ti]);
- UIColor*fg=HexColor(th[@"fg"][ti]);
- self.overrideUserInterfaceStyle=ti==1
+ BOOL video=self.toc.isVideo; // 1.8.69 选集只留系统毛玻璃,不套主题底
+ UIColor*fg=video?UIColor.labelColor:HexColor(th[@"fg"][ti]);
+ if(!video)self.overrideUserInterfaceStyle=ti==1
    ?UIUserInterfaceStyleDark:UIUserInterfaceStyleLight;
  _dim=[UIView new];
  _dim.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.32];
@@ -6674,7 +6767,7 @@ static TocDrawerVC *gTocDrawer=nil; // 挂窗口期间强持有，关闭释放
    [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
  _panel.overrideUserInterfaceStyle=self.overrideUserInterfaceStyle;
  _panel.backgroundColor=UIColor.clearColor;
- _panel.contentView.backgroundColor=[bg colorWithAlphaComponent:0.62];
+ _panel.contentView.backgroundColor=video?UIColor.clearColor:[bg colorWithAlphaComponent:0.62];
  _panel.layer.cornerRadius=24;
  _panel.layer.maskedCorners=kCALayerMaxXMinYCorner|kCALayerMaxXMaxYCorner;
  _panel.layer.masksToBounds=YES;
@@ -11764,7 +11857,7 @@ static NSString *ProbePopupStyleDump(void){
  dispatch_async(dispatch_get_global_queue(
    QOS_CLASS_USER_INITIATED,0),^{
   NSMutableString*out=[NSMutableString stringWithString:
-   @"都阅探针日志 1.8.60 build710\n"];
+   @"都阅探针日志 1.8.70 build720\n"];
   [out appendString:CrashLogExportText()];
   NSString*path=[NSTemporaryDirectory()
    stringByAppendingPathComponent:@"liuyue-probe-log-1.8.53.txt"];
@@ -11809,12 +11902,12 @@ static void ProbeOverlayInstall(void){
  gProbeOverlayBtn.layer.borderWidth=0;
  gProbeOverlayBtn.layer.borderColor=
    [UIColor.whiteColor colorWithAlphaComponent:0.6].CGColor;
- [gProbeOverlayBtn setTitle:@"! 1.8.60" forState:UIControlStateNormal];
+ [gProbeOverlayBtn setTitle:@"! 1.8.70" forState:UIControlStateNormal];
  [gProbeOverlayBtn setTitleColor:UIColor.whiteColor
    forState:UIControlStateNormal];
  gProbeOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.60";
+ gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.70";
  CGRect b=gProbeWindow.bounds;
  gProbeOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2,88,38);
@@ -11834,7 +11927,7 @@ static void ProbeOverlayInstall(void){
    forState:UIControlStateNormal];
  gLogOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gLogOverlayBtn.accessibilityLabel=@"探针日志导出 1.8.60";
+ gLogOverlayBtn.accessibilityLabel=@"探针日志导出 1.8.70";
  gLogOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2+44,88,38);
  gLogOverlayBtn.autoresizingMask=
@@ -11845,6 +11938,14 @@ static void ProbeOverlayInstall(void){
  [rv addSubview:gLogOverlayBtn];
  gProbeWindow.rootViewController=root;
  gProbeWindow.hidden=NO;
+ // 1.8.66 系统弹窗(alert)时探针钮隐藏,不叠在弹窗上
+ [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES
+  block:^(NSTimer*t){
+   UIViewController*top=[(ProbeOverlayRootVC*)root mainTopVC];
+   BOOL alert=[top isKindOfClass:UIAlertController.class];
+   gProbeOverlayBtn.hidden=alert;
+   gLogOverlayBtn.hidden=alert;
+  }];
 }
 
 static UIButton *MakePageProbeButton(id target,SEL action){
@@ -11859,10 +11960,10 @@ static UIButton *MakePageProbeButton(id target,SEL action){
  b.layer.borderColor=UIColor.clearColor.CGColor;
  b.layer.zPosition=999; // 顶层，不被列表/海报/网页盖住
  b.userInteractionEnabled=YES;
- [b setTitle:@"! 1.8.46" forState:UIControlStateNormal];
+ [b setTitle:@"! 1.8.70" forState:UIControlStateNormal];
  [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
  b.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- b.accessibilityLabel=@"坐标探针 1.8.60";
+ b.accessibilityLabel=@"坐标探针 1.8.70";
  [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
  b.hidden=YES; // 0.2.2 单层探针：只显顶层overlay一颗，此钮仅转发导出
  return b;
@@ -11902,7 +12003,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
                             NSString*slug,UIButton*btn){
  UIEdgeInsets safe=vc.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读%@页坐标探针 1.8.60 【%@】\n",page,ProbeScreenForm(vc)];
+ [out appendFormat:@"阅读%@页坐标探针 1.8.70 【%@】\n",page,ProbeScreenForm(vc)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(vc)];
  [out appendFormat:@"page=%@ vcClass=%@ title=%@\n",page,
    NSStringFromClass(vc.class),vc.title?:@""];
@@ -12074,6 +12175,21 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
    [out appendFormat:@"discoverSource name=%@ url=%@ enabled=%@ enabledExplore=%@\n",
      S(dsrc[@"bookSourceName"]),S(dsrc[@"bookSourceUrl"]),
      dsrc[@"enabled"]?:@"(nil)",dsrc[@"enabledExplore"]?:@"(nil)"];
+   { // 1.8.63 书源登录探针:判定/保存/覆盖导入字段,只记
+     // 字段长度与 Cookie 名,不导出值
+    NSMutableArray*cn=[NSMutableArray array];
+    for(NSDictionary*e in LoadCookieJar(dsrc))
+     if(S(e[@"name"]).length)[cn addObject:S(e[@"name"])];
+    [out appendFormat:@"loginDiag level=%ld status=%@ saved=%d expired=%d loginUrlLen=%lu loginUrlIsURL=%d loginUiLen=%lu enabledCookieJar=%@ cookieCount=%lu cookieNames=%@ confirmed=%d\n",
+     (long)SourceLoginLevel(dsrc),SourceLoginStatusText(dsrc),
+     SourceHasSavedLogin(dsrc),LoginExpired(dsrc),
+     (unsigned long)S(dsrc[@"loginUrl"]).length,
+     [S(dsrc[@"loginUrl"]) hasPrefix:@"http"],
+     (unsigned long)S(dsrc[@"loginUi"]).length,
+     dsrc[@"enabledCookieJar"]?:@"(nil)",
+     (unsigned long)cn.count,[cn componentsJoinedByString:@","],
+     [[NSUserDefaults standardUserDefaults]
+       boolForKey:LoginSavedConfirmedKey(dsrc)]]; }
    [out appendFormat:@"exploreUrl len=%lu isJS=%d ruleExplore.bookList=%@ ruleExplore.name=%@\n",
      (unsigned long)raw.length,
      [raw hasPrefix:@"@js:"]||[raw hasPrefix:@"<js>"],
@@ -12119,7 +12235,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
    [out appendFormat:@"downloadWebProbe:\n%@\n",wi]; }@catch(NSException*e){}
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-%@-probe-1.8.60-%@.txt",slug,ProbeScreenSlug(vc)]];
+   [NSString stringWithFormat:@"liuyue-%@-probe-1.8.70-%@.txt",slug,ProbeScreenSlug(vc)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -28000,7 +28116,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  // 悬浮按钮/标题胶囊/阅读竖条的 frame 与中心，核对右栏对齐。
  UIEdgeInsets safe=self.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读页坐标探针 1.8.60 【%@】\n",ProbeScreenForm(self)];
+ [out appendFormat:@"阅读页坐标探针 1.8.70 【%@】\n",ProbeScreenForm(self)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(self)];
  [out appendFormat:@"probe138Context=%@\n",[self probe138Context]];
  [out appendFormat:@"probe138TabBar=%@\n",[self probe138TabBarState]];
@@ -28506,7 +28622,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
    sideCX-[self measuredNavButtonCenterX]];
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-reader-probe-1.8.60-%@.txt",ProbeScreenSlug(self)]];
+   [NSString stringWithFormat:@"liuyue-reader-probe-1.8.70-%@.txt",ProbeScreenSlug(self)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -30574,6 +30690,20 @@ static NSString *ProgressKey(NSDictionary*book,NSDictionary*src){
 }
 static NSDictionary *LoadProgress(NSDictionary*book,NSDictionary*src){
  return [[NSUserDefaults standardUserDefaults] dictionaryForKey:ProgressKey(book,src)];
+}
+// 1.8.69 视频/听书进度显示:第几集+该集已看分钟(sec实存,无分秒只写集数不造假)
+static NSString *EpisodeProgressText(NSDictionary*book,NSDictionary*src,
+ NSInteger idx,BOOL audio){
+ NSString*idv=[S(book[@"bookUrl"]) length]?S(book[@"bookUrl"]):
+  [NSString stringWithFormat:@"%@|%@",S(book[@"name"]),S(book[@"author"])];
+ NSString*key=[NSString stringWithFormat:@"liuyue.%@.progress.%@|%@",
+  audio?@"audio":@"video",S(src[@"bookSourceName"]),idv];
+ NSDictionary*d=[[NSUserDefaults standardUserDefaults] dictionaryForKey:key];
+ if(d&&[d[@"index"] integerValue]==idx&&d[@"sec"]){
+  long mins=(long)([d[@"sec"] doubleValue]/60.0);
+  return [NSString stringWithFormat:@"第%ld集 · %ld分钟",(long)(idx+1),mins];
+ }
+ return [NSString stringWithFormat:@"第%ld集",(long)(idx+1)];
 }
 static void SaveProgressUnified(NSDictionary*book,NSDictionary*src,
  NSInteger idx,NSString*name,NSInteger total,double fraction,
@@ -35246,6 +35376,12 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   forControlEvents:UIControlEventTouchUpInside|
    UIControlEventTouchUpOutside|UIControlEventTouchCancel];
  [_videoControls addSubview:_vSlider];
+ // 1.8.68 进度条点按seek:点轨道任意位置直接跳到该进度
+ // (UISlider默认点按只步进),拖动仍走原scrub链。
+ UITapGestureRecognizer*vTap=[[UITapGestureRecognizer alloc]
+  initWithTarget:self action:@selector(videoSliderTapped:)];
+ vTap.cancelsTouchesInView=NO;
+ [_vSlider addGestureRecognizer:vTap];
  _vSysBtn=[self videoCtlBtn:@"play.rectangle"
   action:@selector(videoSystemTapped)];
  _vSysBtn.accessibilityLabel=@"系统播放器";
@@ -35510,6 +35646,13 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  CrashLogWrite(@"VIDEO inline -> system player");
  [self presentViewController:p animated:YES completion:^{
   YueDuOrientationRefresh(p.view.window,@"avPresent"); }];
+}
+- (void)videoSliderTapped:(UITapGestureRecognizer*)g{
+ if(!_vSlider.enabled||_vSlider.bounds.size.width<=0)return;
+ CGFloat x=[g locationInView:_vSlider].x;
+ _vSlider.value=MAX(0,MIN(1,x/_vSlider.bounds.size.width));
+ [self videoScrubChanged:_vSlider];
+ [self videoScrubEnded:_vSlider];
 }
 - (void)videoScrubChanged:(UISlider*)sl{
  _videoScrubbing=YES;
@@ -36120,8 +36263,13 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
    if(IsPlaceholderChapterName(progName))
      progName=(idx>=0&&idx<(NSInteger)self.chapters.count)
        ?S(self.chapters[idx][@"name"]):@"";
-   _progressL.text=[NSString stringWithFormat:@"%@进度：%ld/%ld · %.0f%% · %@",
-     video?@"观看":(audio?@"收听":@"阅读"),(long)(idx+1),(long)total,pct,progName];;
+   if(video||audio) // 1.8.69 第几集+该集已看分钟
+     _progressL.text=[NSString stringWithFormat:@"%@进度：%@",
+       video?@"观看":@"收听",
+       EpisodeProgressText(self.book,self.source,idx,audio)];
+   else
+     _progressL.text=[NSString stringWithFormat:@"阅读进度：%ld/%ld · %.0f%% · %@",
+       (long)(idx+1),(long)total,pct,progName];
  } else _progressL.text=_diag?:@"";
  // 章节本地缓存状态/缓存全本入口（本地书本身已全本地，视频不缓存）
  BOOL local=IsLocalBook(self.book);
@@ -38457,6 +38605,22 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
 @end
 @implementation DiscoverSourcePickerVC
 - (void)viewDidLoad{ [super viewDidLoad];
+ // 1.8.61 弹层错位/左缘被切:popover 在 Duo 右栏安全区内呈现,
+ // table 默认 insetsContentViewsToSafeArea 把 cell 内容按窗口
+ // 安全区内缩/偏移,顶部行压进玻璃圆角。弹层内容整取消安全区
+ // 内缩(同分组管理 sheet 定版),内容完整对齐弹层可用区。
+ self.tableView.insetsContentViewsToSafeArea=NO;
+ self.tableView.insetsLayoutMarginsFromSafeArea=NO;
+ self.tableView.contentInsetAdjustmentBehavior=
+   UIScrollViewContentInsetAdjustmentNever;
+ // 1.8.63 主题玻璃与系统弹层冲突:popover 自带液态玻璃底
+ // (_UIPopoverGlassBackground),主题整卡玻璃再叠一层就是双层
+ // 玻璃(探针坐实)。选源弹层切透明面板模式(同书签sheet):
+ // 只留系统一层材质,主题玻璃/毛玻璃不再叠到系统弹层上,
+ // 单一材质真相;cell 透明、只管分割线开关。
+ AppThemeSetTableMode(self.tableView,1);
+ self.view.backgroundColor=UIColor.clearColor;
+ self.tableView.backgroundColor=UIColor.clearColor;
  self.tableView.rowHeight=58;
  self.tableView.separatorStyle=UITableViewCellSeparatorStyleSingleLine;
  self.tableView.separatorInset=UIEdgeInsetsMake(0,16,0,0);
@@ -38507,6 +38671,9 @@ static void ScheduleDiscoverBackgroundProbe(NSDictionary*current,
 @end
 @implementation DiscoverAllCatsVC
 - (void)viewDidLoad{ [super viewDidLoad]; self.title=@"全部分类";
+ AppThemeSetTableMode(self.tableView,1); // 1.8.63 同选源弹层:系统材质一层
+ self.view.backgroundColor=UIColor.clearColor;
+ self.tableView.backgroundColor=UIColor.clearColor;
  self.preferredContentSize=CGSizeMake(340,MIN(48*(CGFloat)_entries.count+20,520)); }
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{ return _entries.count; }
 - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip{
@@ -38781,6 +38948,9 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
  [[NSNotificationCenter defaultCenter] addObserver:self
    selector:@selector(refreshExploreNotified:) name:@"LiuYueRefreshExplore" object:nil];
  [[NSNotificationCenter defaultCenter] addObserver:self
+   selector:@selector(sourcesImportedNotified:)
+   name:@"LiuYueSourcesImported" object:nil]; // 1.8.61
+ [[NSNotificationCenter defaultCenter] addObserver:self
    selector:@selector(discoverDidBecomeActive)
    name:UIApplicationDidBecomeActiveNotification object:nil];
  // 1.8.2 发现页后台换屏morph(复用书架1.7.98-1.8.1口径):
@@ -38851,6 +39021,16 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
   if(!ctx.isCancelled)[s discoverForegroundSettleAnimated:YES];
   else [s.view setNeedsLayout]; }];
  else _transitionTargetW=0; }
+- (void)sourcesImportedNotified:(NSNotification*)n{
+ // 1.8.61 覆盖导入后按 url 换新源字典,登录状态/入口按新源判定
+ NSString*url=S(_source[@"bookSourceUrl"]);
+ for(NSDictionary*src in [self eligibleSources])
+  if([S(src[@"bookSourceUrl"]) isEqualToString:url]){
+   if(src!=_source){ _source=src; _builtSource=nil;
+     [self updateSourceUI]; [self reloadEntries]; }
+   return; }
+ _source=[self eligibleSources].firstObject;
+ _builtSource=nil; [self updateSourceUI]; [self reloadEntries]; }
 - (void)refreshExploreNotified:(NSNotification*)n{
  NSString*u=n.userInfo[@"sourceUrl"];
  for(NSDictionary*src in [self eligibleSources])
@@ -38877,7 +39057,12 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
 - (void)viewWillAppear:(BOOL)a{ [super viewWillAppear:a]; RootApplyFixedTop(_scroll,self); [self.view setNeedsLayout];
  { BOOL found=NO; // 按url判存在(字典重建后containsObject会误判换源)
    for(NSDictionary*src in [self eligibleSources])
-     if([S(src[@"bookSourceUrl"]) isEqualToString:S(_source[@"bookSourceUrl"])]){found=YES;break;}
+     if([S(src[@"bookSourceUrl"]) isEqualToString:S(_source[@"bookSourceUrl"])]){
+       found=YES;
+       // 1.8.61 同 url 也换新字典:覆盖导入加的 loginUrl 等字段
+       // 此前被旧字典挡住,登录状态一直免登录
+       if(src!=_source){ _source=src; _builtSource=nil; }
+       break; }
    if(!found){ _source=[self eligibleSources].firstObject; [self reloadEntries]; } }
  if(_builtSourceName&&![_builtSourceName
      isEqualToString:SourceDisplayName(_source)]){
@@ -38885,7 +39070,9 @@ static const void*DiscoverPosterBookKey=&DiscoverPosterBookKey; // 1.6.59
  [self updateSourceUI];
  if(_sections.count)ScheduleDiscoverBackgroundProbe(_source,[self eligibleSources],_sections); }
 - (void)exportPageProbe{ ExportPageProbe(self,@"发现",@"discover",_probeBtn); }
-- (void)updateSourceUI{ if(_builtWidth>0&&_builtSource==_source)return;
+- (void)updateSourceUI{ if(_builtWidth>0&&_builtSource==_source&&
+   [S(_builtSource[@"loginUrl"]) isEqualToString:S(_source[@"loginUrl"])]&&
+   [S(_builtSource[@"loginUi"]) isEqualToString:S(_source[@"loginUi"])])return;
  _builtSource=_source; _builtWidth=0; [self.view setNeedsLayout]; }
 - (UIModalPresentationStyle)adaptivePresentationStyleForPresentationController:
   (UIPresentationController*)pc{ return UIModalPresentationNone; }
@@ -39780,7 +39967,10 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
    double pct=total?MIN(100,MAX(0,((double)idx+
      MIN(1,MAX(0,[prog[@"fraction"] doubleValue])))/
      (double)total*100.0)):0; // 0.3.9 同详情口径
-   self.progressLabel.text=total?[NSString stringWithFormat:@"%ld/%ld · %.0f%%",(long)(idx+1),(long)total,pct]
+   if(isVideo) // 1.8.69 与详情同口径:第几集+已看分钟
+     self.progressLabel.text=EpisodeProgressText(r,src,idx,NO);
+   else
+     self.progressLabel.text=total?[NSString stringWithFormat:@"%ld/%ld · %.0f%%",(long)(idx+1),(long)total,pct]
                                 :[NSString stringWithFormat:@"%ld · %.0f%%",(long)(idx+1),pct];
  } else {
    NSMutableArray*meta=[NSMutableArray array];
@@ -41390,7 +41580,6 @@ static NSString *WebLoginEarlyJS(void){
   @"style.textContent="
   // 1.7.58 不强改站点底色:深色站白字压浅底看不清,原样保留
   @"'html{color-scheme:light dark;}'"
-  @"+'html.liuyue-mask body{visibility:hidden!important;}'"
   @"+'html.liuyue-login-mode,html.liuyue-login-mode body"
   @"{height:100%!important;"
   @"overflow:hidden!important;overscroll-behavior:none!important;}'"
@@ -41424,7 +41613,8 @@ static NSString *WebLoginEarlyJS(void){
   @"{-webkit-font-smoothing:antialiased!important;"
   @"text-rendering:optimizeLegibility!important;}';"
   @"(document.head||root).appendChild(style);"
-  @"root.classList.add('liuyue-mask');"
+  // 1.8.65 整页登录页站点原样:不遮罩隐藏(闪一下再空白即"
+  // 后置隐藏),不改viewport;只有真弹窗登录卡才居中(见cardEl)"
   // 0.1.124: zoom 压窄版式。桌面登录站
   // 改 viewport 为设备宽度按真实尺寸排版:不缩放故清晰,卡宽
   // min(428,100vw-32):vw已是可用宽,再减100双重收窄挤竖屏;外/内竖/内横都适配
@@ -41434,27 +41624,51 @@ static NSString *WebLoginEarlyJS(void){
   @"(document.head||root).appendChild(m);}"
   @"var c='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no';"
   @"if(m.getAttribute('content')!==c)m.setAttribute('content',c);}"
-  @"fixViewport();"
   @"var cardSeen=false,absentSince=0,absentTimer=0,started=Date.now();"
   @"var lastLock=null;"
   @"function notifyLock(locked){"
   @"if(lastLock===locked)return;lastLock=locked;"
   @"try{window.webkit.messageHandlers.liuyueLoginLock"
   @".postMessage(locked?'locked':'unlocked');}catch(e){}}"
+  // 1.8.63 SPA隐藏登录卡后仍命中隐藏表单,login-mode不撤整页空白;"
+  // 候选必须可见且尺寸像卡片;整页容器/iframe登录不zoom不居中"
+  @"function visibleCard(e){if(!e)return false;"
+  @"var r=e.getBoundingClientRect();"
+  @"if(r.width<200||r.height<120)return false;"
+  @"if(r.width>(document.documentElement.clientWidth"
+  @"||window.innerWidth)*1.05||r.height>"
+  @"(document.documentElement.clientHeight"
+  @"||window.innerHeight)*1.3)return false;"
+  @"var cs=getComputedStyle(e);"
+  @"return cs.display!=='none'&&cs.visibility!=='hidden'"
+  @"&&parseFloat(cs.opacity||'1')>0.05;}"
+  @"function vw(){return document.documentElement.clientWidth"
+  @"||window.innerWidth;}"
+  @"function vh(){return document.documentElement.clientHeight"
+  @"||window.innerHeight;}"
   @"function cardEl(){"
   @"var c=document.querySelector('#slogin-pc-login-form')"
-  @"||document.querySelector('.writer-login__content__form')"
-  @"||document.querySelector('[class*=login-form],[id*=login-form],"
-  @"[class*=loginForm],[id*=loginForm]');"
-  @"if(c)return c;"
+  @"||document.querySelector('.writer-login__content__form');"
+  @"if(c&&visibleCard(c))return c;"
+  // 1.8.65 通用判定只认弹窗卡:fixed/absolute悬浮层且不占满"
+  // 整屏;文档流里的登录表单是整页登录页,原样显示不处理。"
+  // 旧版把整页容器当卡居中,innerWidth与可见宽不一致时卡落到"
+  // 屏外+login-mode锁滚动,闪一下后整页空白。"
   @"var pw=document.querySelector('input[type=password]');"
   @"if(!pw)return null;"
-  @"var e=pw.closest('form')||pw.parentElement;"
+  @"var pwr=pw.getBoundingClientRect();"
+  @"if(pwr.width<40||pwr.height<10)return null;"
+  @"var pwcs=getComputedStyle(pw);"
+  @"if(pwcs.display==='none'||pwcs.visibility==='hidden')return null;"
+  @"var e=pw.parentElement;"
   @"while(e&&e!==document.body){var r=e.getBoundingClientRect();"
-  @"if(r.width>=240&&r.height>=180&&r.width<window.innerWidth*0.98)"
-  @"return e;e=e.parentElement;}"
-  @"return pw.closest('form');}"
+  @"var pos=getComputedStyle(e).position;"
+  @"if((pos==='fixed'||pos==='absolute')&&r.width>=240"
+  @"&&r.height>=180&&r.width<vw()*0.92&&r.height<vh()*0.92"
+  @"&&visibleCard(e))return e;e=e.parentElement;}"
+  @"return null;}"
   @"function center(card){"
+  @"if(card.querySelector&&card.querySelector('iframe'))return false;"
   @"fixViewport();"
   @"if(card.id==='slogin-pc-login-form'||"
   @"(card.className&&(''+card.className).indexOf('writer-login')>=0)){"
@@ -41470,7 +41684,7 @@ static NSString *WebLoginEarlyJS(void){
   @"card.style.setProperty('transform','translate(-50%,-50%)','important');"
   @"card.style.setProperty('border-radius','16px','important');"
   @"card.style.setProperty('box-shadow','0 8px 32px rgba(0,0,0,0.12)','important');"
-  @"return;}"
+  @"return true;}"
   // 已 zoom 过时 rect 是缩放后尺寸，除回当前 zoom 得原始尺寸，
   // 避免每次 apply 把卡越缩越小（切验证码/密码重渲染也自洽）
   @"var curZoom=parseFloat(card.style.zoom)||1;"
@@ -41478,9 +41692,8 @@ static NSString *WebLoginEarlyJS(void){
   @"var w=(r.width/curZoom)||card.offsetWidth||428;"
   @"var h=(r.height/curZoom)||card.offsetHeight||428;"
   // 1.7.58 通用卡只缩小不放大,免验证码图被 zoom 重排刷不出
-  @"var scale=Math.min(1,window.innerWidth*0.92/w,"
-  @"window.innerHeight*0.82/h);"
-  @"if(!(scale>0))scale=1;"
+  @"var scale=Math.min(1,vw()*0.92/w,vh()*0.82/h);"
+  @"if(!(scale>=0.75))return false;"
   // 目标宽度取整，减少亚像素边缘发虚
   @"scale=Math.round(w*scale)/w;"
   @"card.style.setProperty('position','fixed','important');"
@@ -41499,8 +41712,14 @@ static NSString *WebLoginEarlyJS(void){
   @"card.style.setProperty('transform-origin','center center','important');"
   @"card.style.setProperty('border-radius','16px','important');"
   @"card.style.setProperty('box-shadow',"
-  @"'0 8px 32px rgba(0,0,0,0.12)','important');}"
-  @"function teardown(){lastCard=null;lastKey='';lastCap=null;"
+  @"'0 8px 32px rgba(0,0,0,0.12)','important');return true;}"
+  @"function teardown(){"
+  @"if(lastCard&&lastCard.style){var props=['position','left','top',"
+  @"'width','max-height','overflow-y','overflow','margin','z-index',"
+  @"'transform','transform-origin','zoom','border-radius',"
+  @"'box-shadow'];for(var i=0;i<props.length;i++)"
+  @"lastCard.style.removeProperty(props[i]);}"
+  @"lastCard=null;lastKey='';lastCap=null;cardSeen=false;"
   @"capCardAdjusted=false;notifyLock(false);"
   @"root.classList.remove('liuyue-mask');"
   @"root.classList.remove('liuyue-captcha-open');"
@@ -41582,9 +41801,9 @@ static NSString *WebLoginEarlyJS(void){
   @"lastCard.style.setProperty('overflow','visible','important');"
   @"var cw=lastCard.offsetWidth,ch=lastCard.offsetHeight;"
   @"lastCard.style.setProperty('left',"
-  @"Math.max(0,(window.innerWidth-cw)/2)+'px','important');"
+  @"Math.max(0,(vw()-cw)/2)+'px','important');"
   @"lastCard.style.setProperty('top',"
-  @"Math.max(0,(window.innerHeight-ch)/2)+'px','important');}"
+  @"Math.max(0,(vh()-ch)/2)+'px','important');}"
   @"logCap(cap);"
   @"setTimeout(function(){try{"
   @"window.dispatchEvent(new Event('resize'));}catch(e){}},60);}"
@@ -41597,22 +41816,21 @@ static NSString *WebLoginEarlyJS(void){
   @"var card=cardEl();"
   @"if(card){cardSeen=true;absentSince=0;"
   // 同卡同尺寸不重复居中:验证码刷新/输入重渲染不被轮询打断
-  @"var key=card.offsetWidth+'x'+card.offsetHeight+'x'+window.innerWidth;"
+  @"var key=card.offsetWidth+'x'+card.offsetHeight+'x'+vw();"
   @"if(card===lastCard&&key===lastKey&&"
   @"root.classList.contains('liuyue-login-mode'))return true;"
   @"lastCard=card;lastKey=key;"
   @"if(absentTimer){clearTimeout(absentTimer);absentTimer=0;}"
-  @"center(card);notifyLock(true);"
+  @"if(center(card)===false){"
+  @"root.classList.remove('liuyue-mask');"
+  @"root.classList.remove('liuyue-login-mode');"
+  @"notifyLock(false);return true;}"
+  @"notifyLock(true);"
   @"root.classList.add('liuyue-login-mode');"
   @"root.classList.remove('liuyue-mask');return true;}"
-  @"if(cardSeen){"
-  @"if(!absentSince){absentSince=Date.now();"
-  // 观察器只在 DOM 变化时回调、轮询 60 秒后停：登录耗时久了再
-  // 换页，没有这次定时复查就会一直锁着/藏着新页面
-  @"absentTimer=setTimeout(function(){absentTimer=0;apply();},1300);}"
-  @"else if(Date.now()-absentSince>1200)teardown();}"
-  @"else if(Date.now()-started>5000)teardown();"
-  @"return false;}"
+  // 1.8.65 无弹窗卡立即恢复原样,不等超时不遮罩;观察器保留,"
+  // 迟到的弹窗卡仍会居中。整页登录页全程零注入隐藏/缩放。"
+  @"teardown();return false;}"
   @"window.__liuyueLoginApply=apply;"
   @"new MutationObserver(function(){apply();})"
   @".observe(root,{childList:true,subtree:true});"
@@ -41620,7 +41838,7 @@ static NSString *WebLoginEarlyJS(void){
   @"window.addEventListener('load',apply);"
   @"window.addEventListener('resize',apply);"
   @"var iv=setInterval(function(){apply();"
-  @"if(cardSeen||Date.now()-started>60000)clearInterval(iv);},300);"
+  @"if(Date.now()-started>60000)clearInterval(iv);},300);"
   @"apply();return 'installed';})()";
 }
 // 1.7.59 验证码常在跨域 iframe 里(极验/腾讯/易盾等),主框架
@@ -41849,7 +42067,12 @@ static NSString *WebCaptchaFixJS(void){
    [_visitedHosts addObject:[NSURL URLWithString:u].host];
  if(u.length){
   [_spin startAnimating];
-  [_web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:u]]];
+  __weak typeof(self)wsInj=self;
+  InjectJarCookiesToWebStore(self.source,^{
+   WebLoginVC*s=wsInj; if(!s)return;
+   [s->_web loadRequest:[NSURLRequest
+     requestWithURL:[NSURL URLWithString:u]]];
+  });
  }
 }
 - (void)closeTapped{
@@ -41960,6 +42183,10 @@ static NSString *WebCaptchaFixJS(void){
      MarkLoginSavedConfirmed(src);
      ClearLoginStateMarks(src);
    }
+   [[Engine shared] clearFetchCache];
+   [[NSNotificationCenter defaultCenter]
+    postNotificationName:@"LiuYueRefreshExplore" object:nil
+    userInfo:@{@"sourceUrl":S(src[@"bookSourceUrl"])}];
    if(!announce)return;
    NSString*title,*msg;
    if(!SourceCookieJarEnabled(src)){
@@ -42378,6 +42605,7 @@ static NSString *WebCaptchaFixJS(void){
  ClearLoginStateMarks(src);
  [ud synchronize];
  [self.tableView reloadData];
+ [[Engine shared] clearFetchCache]; // 1.8.65 登录态变化,旧拦截响应作废
  [[NSNotificationCenter defaultCenter]
   postNotificationName:@"LiuYueRefreshExplore" object:nil
   userInfo:@{@"sourceUrl":url}];
@@ -43045,7 +43273,13 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
  [[NSNotificationCenter defaultCenter] addObserver:self
    selector:@selector(sourceCheckUpdated:)
    name:@"LiuYueSourceCheckUpdated" object:nil];
+ [[NSNotificationCenter defaultCenter] addObserver:self
+   selector:@selector(sourcesImportedRefresh:)
+   name:@"LiuYueSourcesImported" object:nil]; // 1.8.61
 }
+- (void)sourcesImportedRefresh:(NSNotification*)n{
+ if(self.isViewLoaded){ [self refreshLocalUrls];
+  [self rebuildChips]; [self refreshVisible]; } }
 - (void)sourceCheckUpdated:(NSNotification*)n{
  _checkResults=[[[NSUserDefaults standardUserDefaults]
    dictionaryForKey:@"liuyue.sourceCheckResults"] mutableCopy]
@@ -43844,6 +44078,13 @@ static NSDictionary *SrcField(NSString*path,NSString*label,NSString*kind){
    style:UIAlertActionStyleDefault handler:^(UIAlertAction*a){
      [ws.navigationController pushViewController:SourceInfoVC(s)
        animated:YES]; }]];
+ // 1.8.61 管理菜单加登录入口(老app可点选登录打开页面):
+ // loginUrl 真网址走通用登录浏览器、loginUi 走表单,同一 LoginVC
+ if(SourceLoginLevel(s)>0)
+  [ac addAction:[UIAlertAction actionWithTitle:@"登录"
+   style:UIAlertActionStyleDefault handler:^(UIAlertAction*a){
+     LoginVC*lv=[LoginVC new]; lv.source=s;
+     [ws.navigationController pushViewController:lv animated:YES]; }]];
  [ac addAction:[UIAlertAction actionWithTitle:@"改名"
    style:UIAlertActionStyleDefault handler:^(UIAlertAction*a){
      [ws renameSource:s]; }]];
@@ -44502,10 +44743,11 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
   @"if(v.length<6||v.length>4096)return;"
   @"out.push({k:String(k),v:v,from:from});}"
   @"function scan(k,v,from,depth){"
-  @"if(depth>2||v==null)return;"
+  @"if(depth>3||v==null)return;"
   @"if(typeof v==='string'){"
-  @"if(/token|auth|session|jwt|sid/i.test(k))push(k,v,from);"
+  @"if(/token|auth|session|jwt|sid|userinfo|user_info/i.test(k))push(k,v,from);"
   @"var t=v.trim();"
+  @"try{if(t.indexOf('%7B')===0||t.indexOf('%5B')===0)t=decodeURIComponent(t);}catch(e){}"
   @"if((t[0]==='{'||t[0]==='[')&&t.length<20000){"
   @"try{scan(k,JSON.parse(t),from,depth+1);}catch(e){}}"
   @"return;}"
@@ -44517,6 +44759,15 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
   @"try{for(var i=0;i<sessionStorage.length;i++){"
   @"var k=sessionStorage.key(i);"
   @"scan(k,sessionStorage.getItem(k),'sessionStorage',0);}}catch(e){}"
+  @"try{var ks=[];"
+  @"function snap(st,area){for(var i=0;i<st.length;i++){var k=st.key(i);"
+  @"ks.push(area+':'+k);var v=st.getItem(k);"
+  @"if(v&&v.length<=20000&&/^(user|userinfo|iyfuserinfo|token|auth|login)/i.test(k))"
+  @"out.push({k:'__store__',from:area,"
+  @"v:JSON.stringify({k:k,v:v})});}}"
+  @"snap(localStorage,'L');snap(sessionStorage,'S');"
+  @"out.push({k:'__keys__',v:ks.join(',').slice(0,500),from:'keys'});}"
+  @"catch(e){}"
   @"try{document.cookie.split(';').forEach(function(p){"
   @"var i=p.indexOf('=');if(i>0)"
   @"scan(p.slice(0,i).trim(),p.slice(i+1).trim(),'document.cookie',0);"
@@ -44601,6 +44852,48 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
     @"value":c.value?:@"",@"from":@"cookie"}];
  }
  StoreCookies(src,mine);
+ // 1.8.66 登录态可能在 localStorage user/userinfo(酷播 L:user):
+ // 整值快照按源保存,打开登录页注回,不导出值
+ {
+  NSMutableDictionary*snap=[NSMutableDictionary dictionary];
+  id oldSnap=JSONParse([ud stringForKey:
+    [NSString stringWithFormat:@"loginStorage_%@",url]]);
+  if([oldSnap isKindOfClass:NSDictionary.class])
+   [snap addEntriesFromDictionary:oldSnap];
+  for(NSDictionary*it in raw){
+   if(![S(it[@"name"]) isEqualToString:@"__store__"])continue;
+   id e=JSONParse(S(it[@"value"]));
+   if(![e isKindOfClass:NSDictionary.class])continue;
+   NSString*area=[S(it[@"from"]) isEqualToString:@"S"]
+     ?@"session":@"local";
+   NSMutableDictionary*m=[snap[area] isKindOfClass:
+     NSDictionary.class]?[snap[area] mutableCopy]
+     :[NSMutableDictionary dictionary];
+   m[S(e[@"k"])]=S(e[@"v"]); snap[area]=m;
+  }
+  if(snap.count){
+   NSData*sd=[NSJSONSerialization dataWithJSONObject:snap
+     options:0 error:nil];
+   if(sd){
+    NSString*snapOut=[[NSString alloc]initWithData:sd
+      encoding:NSUTF8StringEncoding];
+    [ud setObject:snapOut
+      forKey:[NSString stringWithFormat:@"loginStorage_%@",url]];
+    // 1.8.68 再按主域存一份:源URL子域/尾斜杠变化时注回仍命中
+    NSString*host=[NSURL URLWithString:url].host?:@"";
+    NSArray*hp=[host componentsSeparatedByString:@"."];
+    if(hp.count>2)host=[[hp subarrayWithRange:
+      NSMakeRange(hp.count-2,2)] componentsJoinedByString:@"."];
+    if(host.length)[ud setObject:snapOut
+      forKey:[NSString stringWithFormat:@"loginStorage_host_%@",host]];
+    CrashLogWrite([NSString stringWithFormat:
+      @"LOGIN storage-save src=%@ localKeys=%@ sessionKeys=%@",
+      S(src[@"bookSourceName"]),
+      [[snap[@"local"] allKeys] componentsJoinedByString:@","],
+      [[snap[@"session"] allKeys] componentsJoinedByString:@","]]);
+   }
+  }
+ }
  // 候选过滤:游客/CSRF 名、默认变量、过短一律不算;
  // 非显式保存(离开页面自动抓)只认首载后新出现/变化的值,
  // 防游客 token 被写成已登录(0.1.130 教训)
@@ -44609,7 +44902,8 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
  for(NSDictionary*it in raw){
   NSString*name=S(it[@"name"]),*value=TrimmedCredential(S(it[@"value"]));
   NSString*ln=name.lowercaseString;
-  if(!name.length||GuestCredentialName(ln))continue;
+  if(!name.length||[name hasPrefix:@"__"]||
+     GuestCredentialName(ln))continue;
   if(!PlausibleCredentialValue(value,8))continue;
   if(IsDefaultCredentialValue(src,value))continue;
   if(!explicit&&[baseline containsObject:value])continue;
@@ -44734,6 +45028,13 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
     encoding:NSUTF8StringEncoding]
     forKey:[NSString stringWithFormat:@"loginHeader_%@",url]];
  }
+ // 1.8.66 无声明键但有强候选(userinfo Cookie/JSON 内 token):
+ // 按原名写 loginInfo,源脚本 java.getLoginInfo() 可取,不再报没抓到
+ if(!assigned.count&&best&&[best[@"score"] integerValue]>=50&&
+    (explicit||strongCookie)){
+  info[S(best[@"name"])]=S(best[@"value"]);
+  [assigned addObject:S(best[@"name"])];
+ }
  BOOL gotToken=assigned.count>0;
  if(gotToken||strongCookie){
   MarkLoginSavedConfirmed(src);
@@ -44748,14 +45049,26 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
    (unsigned long)S(c[@"value"]).length,
    (long)[c[@"score"] integerValue]]];
  }
+ NSMutableArray*ckDesc=[NSMutableArray array];
+ for(NSHTTPCookie*c in mine)
+  [ckDesc addObject:[NSString stringWithFormat:@"%@@%@/len%lu/exp%.0f",
+   c.name,c.domain,(unsigned long)c.value.length,
+   c.expiresDate?[c.expiresDate timeIntervalSince1970]:0]];
+ NSString*storageKeys=@"";
+ for(NSDictionary*it in raw)
+  if([S(it[@"name"]) isEqualToString:@"__keys__"])
+   storageKeys=S(it[@"value"]);
  CrashLogWrite([NSString stringWithFormat:
   @"LOGIN harvest src=%@ explicit=%d cookies=%ld strong=%d "
-  @"candidates=%lu declared=%@ assigned=%@ cand=%@",
+  @"candidates=%lu declared=%@ assigned=%@ cand=%@ ck=%@ keys=%@",
   S(src[@"bookSourceName"]),explicit,(long)cookieCount,strongCookie,
   (unsigned long)cands.count,
   [declared componentsJoinedByString:@","],
   [assigned componentsJoinedByString:@","],
-  [candDesc componentsJoinedByString:@","]]);
+  [candDesc componentsJoinedByString:@","],
+  [ckDesc componentsJoinedByString:@","],
+  storageKeys]);
+ [[Engine shared] clearFetchCache]; // 1.8.65 登录后旧拦截响应作废
  [[NSNotificationCenter defaultCenter]
   postNotificationName:@"LiuYueRefreshExplore" object:nil
   userInfo:@{@"sourceUrl":url}];
@@ -44767,8 +45080,13 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
    @"已抓取 Token 并写入 %@，同时同步 %ld 个 Cookie。"
    @"返回后重新搜索或播放即可。",
    [assigned componentsJoinedByString:@"、"],(long)cookieCount];
+ }else if(strongCookie){
+  title=@"登录态已保存"; saved=YES;
+  msg=[NSString stringWithFormat:
+   @"已同步 %ld 个 Cookie（含登录信息）并保存登录态。"
+   @"返回后重新搜索或播放即可。",(long)cookieCount];
  }else if(cookieCount>0){
-  title=@"Cookie 已同步"; saved=strongCookie;
+  title=@"Cookie 已同步"; saved=NO;
   msg=[NSString stringWithFormat:
    @"已同步 %ld 个 Cookie，但没抓到可识别的 Token。"
    @"若该源需要 Token，请回登录页在表单里手动填写保存。",
@@ -44879,6 +45197,42 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
    initWithSource:WebCaptchaFixJS()
    injectionTime:WKUserScriptInjectionTimeAtDocumentStart
    forMainFrameOnly:NO]];
+  // 1.8.66 注回登录 storage 快照(user/userinfo 类键):
+  // 站点登录态在 localStorage 时重开登录页不再要求重新登录
+  NSString*snapStr=[[NSUserDefaults standardUserDefaults]
+   stringForKey:[NSString stringWithFormat:@"loginStorage_%@",
+    S(_loginSource[@"bookSourceUrl"])]];
+  if(!snapStr.length){
+   // 1.8.68 旧键未命中按主域回退(子域/尾斜杠变化)
+   NSString*host=[NSURL URLWithString:
+     S(_loginSource[@"bookSourceUrl"])].host?:@"";
+   NSArray*hp=[host componentsSeparatedByString:@"."];
+   if(hp.count>2)host=[[hp subarrayWithRange:
+     NSMakeRange(hp.count-2,2)] componentsJoinedByString:@"."];
+   if(host.length)snapStr=[[NSUserDefaults standardUserDefaults]
+     stringForKey:[NSString stringWithFormat:
+      @"loginStorage_host_%@",host]];
+  }
+  CrashLogWrite([NSString stringWithFormat:
+   @"LOGIN storage-restore src=%@ snapLen=%lu",
+   S(_loginSource[@"bookSourceName"]),
+   (unsigned long)snapStr.length]);
+  if(snapStr.length){
+   NSString*restoreJS=[NSString stringWithFormat:
+    @"(function(){function apply(){try{var s=%@;"
+    @"for(var k in (s.local||{}))"
+    @"localStorage.setItem(k,s.local[k]);"
+    @"for(var k2 in (s.session||{}))"
+    @"sessionStorage.setItem(k2,s.session[k2]);"
+    @"}catch(e){}}apply();"
+    // 1.8.68 站点脚本可能在初始化时清掉/覆盖,DOM就绪后再应用一次
+    @"document.addEventListener('DOMContentLoaded',apply);"
+    @"setTimeout(apply,800);})()",snapStr];
+   [cfg.userContentController addUserScript:[[WKUserScript alloc]
+    initWithSource:restoreJS
+    injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+    forMainFrameOnly:YES]];
+  }
  }
  _web=[[WKWebView alloc]initWithFrame:self.view.bounds
   configuration:cfg];
@@ -44949,7 +45303,13 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
  NSURL*url=[NSURL URLWithString:S(_entry[@"url"])];
  if(_loginSource&&url.host)[_loginHosts addObject:url.host];
  _initialFile=_loginSource?NO:DownloadIsBookExt(url.pathExtension);
- if(url)[_web loadRequest:[NSURLRequest requestWithURL:url]];
+ if(url&&_loginSource){
+  __weak typeof(self)wsInj=self;
+  InjectJarCookiesToWebStore(_loginSource,^{
+   DownloadWebVC*s=wsInj; if(!s)return;
+   [s->_web loadRequest:[NSURLRequest requestWithURL:url]];
+  });
+ }else if(url)[_web loadRequest:[NSURLRequest requestWithURL:url]];
  [self updateNavButtons];
 }
 - (void)dealloc{
@@ -44973,13 +45333,17 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
  _lastRightSafe=right; _lastTopSafe=top;
  [_web evaluateJavaScript:[NSString stringWithFormat:
   @"var de=document.documentElement;"
+  // 1.8.65 换算以clientWidth为准:探针innerW=951(内屏残留)"
+  // 而可见宽466,按innerWidth算bodyPadR=171挤压整页;"
+  // 桌面页clientWidth=innerWidth,换算不变。"
+  @"var vw=document.documentElement.clientWidth||window.innerWidth;"
   @"de.style.setProperty('--duyue-safe-right',"
-  @"(%.1f*window.innerWidth/%.1f)+'px');"
+  @"(%.1f*vw/%.1f)+'px');"
   @"de.style.setProperty('--duyue-safe-top',"
   @"(%.1f*%@)+'px');"
   @"window.dispatchEvent(new Event('resize'))",right,w,top,
   _loginSource?@"0":[NSString stringWithFormat:
-   @"window.innerWidth/%.1f",w]]
+   @"vw/%.1f",w]]
   completionHandler:nil];
 }
 // 1.5.18 探针量测:核对注入样式是否落页面(bodyPadR应=84)、
@@ -45010,7 +45374,11 @@ static NSString *DownloadResolveTaskPath(NSDictionary*task){
    "+' safeVar='+cs.getPropertyValue('--duyue-safe-right')+' safeTopVar='+cs.getPropertyValue('--duyue-safe-top')"
    "+' styleEl='+(document.getElementById('duyue-safe-style')?1:0)"
    "+' envRight='+(window.__duyueEnvRight||0)+' envTop='+(window.__duyueEnvTop||0)" 
-   "+' viewportMeta='+(vp?vp.getAttribute('content'):'(none)') })()";
+   "+' viewportMeta='+(vp?vp.getAttribute('content'):'(none)') "
+   "+' htmlClass='+de.className"
+   "+' bodyOverflow='+(bs?bs.overflow:'')"
+   "+' pwCount='+document.querySelectorAll("
+   "'input[type=password]').length })()";
  __weak typeof(self)ws=self;
  [_web evaluateJavaScript:js completionHandler:^(id r,NSError*e){
   DownloadWebVC*sv=ws; if(!sv)return;
