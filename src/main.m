@@ -37618,6 +37618,33 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  [self videoSyncControls];
  CrashLogWrite(@"VIDEO inline pip stop");
 }
+- (void)pictureInPictureController:
+    (AVPictureInPictureController*)c
+    failedToStartPictureInPictureWithError:(NSError*)error{
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO inline pip fail %@",error.localizedDescription?:@""]);
+ UIAlertController*ac=[UIAlertController
+  alertControllerWithTitle:@"小窗播放启动失败"
+  message:error.localizedDescription.length?error.localizedDescription
+   :@"系统未能启动画中画，请稍后再试。"
+  preferredStyle:UIAlertControllerStyleAlert];
+ [ac addAction:[UIAlertAction actionWithTitle:@"好"
+  style:UIAlertActionStyleDefault handler:nil]];
+ [self presentViewController:ac animated:YES completion:nil];
+}
+- (void)videoEnsurePiP{
+ // 1.9.16 小窗无效根因:点按时才新建控制器立刻start,
+ // isPictureInPicturePossible尚未落定,系统静默失败。
+ // 播放器建好即提前建控制器,点按时已possible。
+ if(_vPiP||!_videoLayer||
+    ![AVPictureInPictureController isPictureInPictureSupported])return;
+ _vPiP=[[AVPictureInPictureController alloc]
+  initWithPlayerLayer:_videoLayer];
+ _vPiP.delegate=self;
+ if([_vPiP respondsToSelector:
+     @selector(setCanStartPictureInPictureAutomaticallyFromInline:)])
+  _vPiP.canStartPictureInPictureAutomaticallyFromInline=YES;
+}
 - (void)videoSkipSave:(double)v tail:(BOOL)tail{
  v=MIN(600,MAX(0,round(v)));
  [[NSUserDefaults standardUserDefaults] setDouble:v
@@ -37694,6 +37721,29 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  }
  [self videoRebuildSidePanel];
 }
+- (void)videoStartPiPRetry:(NSInteger)n{
+ if(!_vPiP||_vPiP.isPictureInPictureActive)return;
+ if(_vPiP.isPictureInPicturePossible){
+  [_vPiP startPictureInPicture];
+  CrashLogWrite(@"VIDEO inline pip start");
+  return;
+ }
+ if(n>=20){ // 约2秒仍不可用:明说,不静默无反应
+  CrashLogWrite(@"VIDEO inline pip not-possible");
+  UIAlertController*ac=[UIAlertController
+   alertControllerWithTitle:@"小窗播放不可用"
+   message:@"当前播放状态不支持画中画，请等画面播放后再试。"
+   preferredStyle:UIAlertControllerStyleAlert];
+  [ac addAction:[UIAlertAction actionWithTitle:@"好"
+   style:UIAlertActionStyleDefault handler:nil]];
+  [self presentViewController:ac animated:YES completion:nil];
+  return;
+ }
+ __weak typeof(self)ws=self;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+  (int64_t)(0.1*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  [ws videoStartPiPRetry:n+1]; });
+}
 - (void)videoPiPTapped{
  if(![AVPictureInPictureController
       isPictureInPictureSupported]||!_videoLayer){
@@ -37706,17 +37756,14 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   [self presentViewController:ac animated:YES completion:nil];
   return;
  }
- if(!_vPiP){
-  _vPiP=[[AVPictureInPictureController alloc]
-   initWithPlayerLayer:_videoLayer];
-  _vPiP.delegate=self;
-  if([_vPiP respondsToSelector:
-      @selector(setCanStartPictureInPictureAutomaticallyFromInline:)])
-   _vPiP.canStartPictureInPictureAutomaticallyFromInline=YES;
- }
+ [self videoEnsurePiP];
+ if(!_vPiP)return;
+ AVAudioSession*as=AVAudioSession.sharedInstance;
+ [as setCategory:AVAudioSessionCategoryPlayback
+  mode:AVAudioSessionModeDefault options:0 error:nil];
+ [as setActive:YES error:nil];
  [self videoCloseSidePanel];
- [_vPiP startPictureInPicture];
- CrashLogWrite(@"VIDEO inline pip start");
+ [self videoStartPiPRetry:0];
 }
 - (void)videoCheckSkip{
  if(!_videoActive||!_videoPlaying||!_videoPlayer||
@@ -37990,6 +38037,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   _videoPlayer.muted=NO; _videoPlayer.volume=1.0;
   _videoPlayer.allowsExternalPlayback=YES; // 投屏
   _videoLayer.player=_videoPlayer;
+  [self videoEnsurePiP]; // 1.9.16 提前建小窗控制器
   __weak typeof(self)ws=self;
   _videoTimeObs=[_videoPlayer addPeriodicTimeObserverForInterval:
    CMTimeMakeWithSeconds(0.5,NSEC_PER_SEC) queue:nil
