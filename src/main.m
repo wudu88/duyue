@@ -29,7 +29,7 @@
 
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.9.16 正式版探针关(代码保留)
+#define YUEDU_DEBUG_PROBE 0 // 1.9.17 正式版探针关(代码保留)
 // 1.8.76 探针版本号读包内 Info.plist,不再写死(1.8.75 漏改显 1.8.74)
 static NSString *AppVersionStr(void){
  return NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"?"; }
