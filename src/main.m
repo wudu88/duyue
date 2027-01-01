@@ -29,7 +29,12 @@
 
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.8.70 正式版探针关(代码保留)
+#define YUEDU_DEBUG_PROBE 0 // 1.9.16 正式版探针关(代码保留)
+// 1.8.76 探针版本号读包内 Info.plist,不再写死(1.8.75 漏改显 1.8.74)
+static NSString *AppVersionStr(void){
+ return NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"?"; }
+static NSString *AppBuildStr(void){
+ return NSBundle.mainBundle.infoDictionary[@"CFBundleVersion"]?:@"?"; }
 // 1.7.63 源 JS startBrowser(html) 自带播放页计数:播放页取流
 // 前后对比,源已弹解密页时不再叠 AVPlayer 播加密直链
 static volatile int gStartBrowserHTMLCount=0;
@@ -246,7 +251,8 @@ static void CrashLogInstall(void){
      CrashLogMemMB(),gLastReaderState?:@"(none)"]);
    }];
   CrashLogWrite([NSString stringWithFormat:
-   @"session-start version=1.8.70 build=720 ios=%@ prevCrash=%d state=foreground",
+   @"session-start version=%@ build=%@ ios=%@ prevCrash=%d state=foreground",
+   AppVersionStr(),AppBuildStr(),
    UIDevice.currentDevice.systemVersion,gPrevCrashDetected]);
  }@catch(NSException*e){}
 }
@@ -620,6 +626,9 @@ static void YueDuRequestOrientationMask(UIInterfaceOrientationMask mask){
 // 复用系统 interactivePop 的转场处理（导航栏/大标题/Duo 右栏动画
 // 与边缘返回完全一致），只是把触发手势从边缘 pan 换成全屏 pan。
 // 阅读页排除：右滑是上一页翻页手势，不能被返回抢走。
+@interface NSObject (YueDuGlobalBack)
+- (BOOL)yueduGlobalBackAllowedAtPoint:(CGPoint)pt inView:(UIView*)v;
+@end
 @interface LiuYueNavController : UINavigationController
   <UIGestureRecognizerDelegate>
 @end
@@ -652,11 +661,13 @@ static void YueDuRequestOrientationMask(UIInterfaceOrientationMask mask){
  UIViewController*top=self.topViewController;
  // 阅读页右滑翻上一页；类名判定避免此处前向声明整个 ReaderVC
  if([top isKindOfClass:NSClassFromString(@"ReaderVC")])return NO;
- // 1.8.68 播放页去掉全局返回:全屏右滑会抢进度条右拖快进
- // (探针:slider 176,390,348,32,右拖先触发pop)。只保留
- // 左边缘24pt内系统式返回,按钮返回不受影响。
+ // 1.9.0 播放页非全屏:播放器区域外全局右滑返回;
+ // 播放器内/全屏仍只左边缘24pt,防抢进度条右拖快进
+ // (1.8.68探针:slider右拖先触发pop)。判定在VideoPlayVC,
+ // 按videoBox实际frame,不按整页/固定头猜区域。
  if([top isKindOfClass:NSClassFromString(@"VideoPlayVC")]&&
-    [g locationInView:g.view].x>24)return NO;
+    ![top yueduGlobalBackAllowedAtPoint:[g locationInView:g.view]
+      inView:g.view])return NO;
  // 仅明确的向右横滑才开始：竖向滚动/左滑不抢，列表滚动不受影响
  CGPoint t=[(UIPanGestureRecognizer*)g translationInView:g.view];
  return t.x>0&&fabs(t.x)>fabs(t.y);
@@ -699,6 +710,123 @@ static BOOL ChapterCountPlausible(NSInteger chap,NSString*word,BOOL isVideo){
  double w=[word doubleValue];
  if([word containsString:@"万"])w*=10000;
  return w<=500000;
+}
+// 1.8.74 线路分组目录有效集数:卷名「线路 · X」>=2组时
+// 集数取首组(自动优选)集数,不把多线重复集算成几千集。
+static NSString *LineGroupTitleOf(NSString*name){
+ if(![name hasPrefix:@"线路"])return nil;
+ NSString*rest=[[name substringFromIndex:2]
+  stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+ if([rest hasPrefix:@"·"]||[rest hasPrefix:@":"]||
+    [rest hasPrefix:@"："]){
+  NSString*t=[[rest substringFromIndex:1]
+   stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  return t.length?t:nil;
+ }
+ return nil;
+}
+// 1.8.99 目录分组/有效集数单条缓存:懂片目录10185章(35线x290集),
+// 旧版EpisodeOrdinalOf/EffectiveChapterCount每次调用全扫并重建
+// 35组eps数组,选集一趟调多次(playTapped两次序号+有效集数+
+// presentPlayer续播判定),主线程反复造万级对象。目录数组只整表
+// 替换不原地改,按指针+条数+首尾元素缓存一份,同目录零重扫。
+static NSArray *gCatalogChapters=nil;
+static NSArray *gCatalogGroups=nil;
+static NSUInteger gCatalogEffective=0;
+static void ChapterCatalogOf(NSArray*chs,NSArray**outGroups,
+ NSUInteger*outEffective){
+ if(![chs isKindOfClass:NSArray.class]){
+  if(outGroups)*outGroups=@[]; if(outEffective)*outEffective=0; return; }
+ @synchronized([NSObject class]){
+  if(gCatalogChapters==chs&&gCatalogGroups){
+   if(outGroups)*outGroups=gCatalogGroups;
+   if(outEffective)*outEffective=gCatalogEffective;
+   return;
+  }
+  NSRegularExpression*re=[NSRegularExpression
+   regularExpressionWithPattern:@"^线路\\s*[·:：]\\s*.+$"
+   options:0 error:nil];
+  NSMutableArray*groups=[NSMutableArray array];
+  NSMutableDictionary*cur=nil;
+  NSUInteger effGroups=0,firstEps=0,curEps=0; BOOL inGroup=NO;
+  for(NSUInteger i=0;i<chs.count;i++){
+   NSDictionary*ch=chs[i];
+   if(![ch isKindOfClass:NSDictionary.class])continue;
+   BOOL vol=[ch[@"isVolume"] boolValue]||![S(ch[@"url"]) length];
+   if(vol){
+    NSString*name=S(ch[@"name"]);
+    NSString*title=LineGroupTitleOf(name);
+    if(title){
+     cur=[NSMutableDictionary dictionary];
+     cur[@"title"]=title; cur[@"vol"]=@(i);
+     cur[@"eps"]=[NSMutableArray array];
+     [groups addObject:cur];
+    }else cur=nil;
+    if([re firstMatchInString:name options:0
+        range:NSMakeRange(0,name.length)]){
+     if(effGroups==1)firstEps=curEps;
+     effGroups++; curEps=0; inGroup=YES;
+    }else inGroup=NO;
+    continue;
+   }
+   if(cur)[cur[@"eps"] addObject:@(i)];
+   if(inGroup)curEps++;
+  }
+  if(effGroups==1)firstEps=curEps;
+  NSMutableArray*out=[NSMutableArray array];
+  for(NSDictionary*g in groups)if([g[@"eps"] count])[out addObject:g];
+  gCatalogChapters=chs;
+  gCatalogGroups=out.count>=2?out:@[];
+  gCatalogEffective=(effGroups>=2&&firstEps)?firstEps:chs.count;
+  if(outGroups)*outGroups=gCatalogGroups;
+  if(outEffective)*outEffective=gCatalogEffective;
+ }
+}
+static NSUInteger EffectiveChapterCount(NSArray*chs){
+ NSUInteger eff=0; ChapterCatalogOf(chs,NULL,&eff); return eff;
+}
+static NSArray *ChapterLineGroupsOf(NSArray*chs){
+ NSArray*g=nil; ChapterCatalogOf(chs,&g,NULL); return g?:@[];
+}
+// 组内序号(0起);无分组时按可播集序数,卷头不计数
+static NSInteger EpisodeOrdinalOf(NSArray*chs,NSInteger idx){
+ if(!chs.count||idx<0||idx>=(NSInteger)chs.count)return -1;
+ NSArray*groups=ChapterLineGroupsOf(chs);
+ if(groups.count>=2){
+  // 1.8.99 先按卷头定位所在组(35组),组内集连续时序号直算,
+  // 不再逐组逐集扫10185个NSNumber;对不上再全扫兜底。
+  NSInteger gi=-1;
+  for(NSUInteger i=0;i<groups.count;i++){
+   if([groups[i][@"vol"] integerValue]<=idx)gi=(NSInteger)i;
+   else break;
+  }
+  if(gi>=0){
+   NSArray*eps=groups[gi][@"eps"];
+   NSInteger ord=idx-[groups[gi][@"vol"] integerValue]-1;
+   if(ord>=0&&ord<(NSInteger)eps.count&&
+      [eps[ord] integerValue]==idx)return ord;
+   for(NSUInteger i=0;i<eps.count;i++)
+    if([eps[i] integerValue]==idx)return (NSInteger)i;
+  }
+  return -1;
+ }
+ NSInteger ord=-1;
+ for(NSInteger i=0;i<=idx;i++){
+  NSDictionary*ch=chs[i];
+  if([ch[@"isVolume"] boolValue]||![S(ch[@"url"]) length])continue;
+  ord++;
+ }
+ return ord;
+}
+static NSInteger EpisodeNumberFromName(NSString*name){
+ if(!name.length)return -1;
+ NSRegularExpression*re=[NSRegularExpression
+  regularExpressionWithPattern:@"第\\s*(\\d+)\\s*[集话回]"
+  options:0 error:nil];
+ NSTextCheckingResult*m=[re firstMatchInString:name options:0
+  range:NSMakeRange(0,name.length)];
+ if(m)return [[name substringWithRange:[m rangeAtIndex:1]] integerValue];
+ return -1;
 }
 
 // ---------- JSONPath ----------
@@ -2973,6 +3101,15 @@ static NSString *SourceDisplayName(NSDictionary*src){
  NSString*a=SourceAlias(src);
  return a.length?a:S(src[@"bookSourceName"]);
 }
+// 1.9.7 原始名只作ID关联(记录sourceName/进度键),显示统一改名:
+// 只有原名的场合(记录/状态行)按原名找回书源再取显示名,找不到原样。
+static NSString *DisplayNameForSourceName(NSString*orig){
+ if(!orig.length)return orig?:@"";
+ for(NSDictionary*cand in [Engine shared].sources)
+  if([S(cand[@"bookSourceName"]) isEqualToString:orig])
+   return SourceDisplayName(cand);
+ return orig;
+}
 static void SetSourceAlias(NSDictionary*src,NSString*alias){
  NSString*u=S(src[@"bookSourceUrl"]); if(!u.length)return;
  NSString*a=[S(alias) stringByTrimmingCharactersInSet:
@@ -4214,7 +4351,6 @@ static NSString *LYPackagesScript(void){
    // 本地源文件后删除旧存储;书架/进度/登录凭证都按
    // bookSourceUrl/sourceName 关联,不动,迁移后原样命中。
    // 登录同步链路保留:同步到的 private_source 改走
-   // importLocalSources 写本地源。
    NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
    id lj=JSONParse([NSString stringWithContentsOfFile:LocalSourcesPath()
      encoding:NSUTF8StringEncoding error:nil]);
@@ -6994,6 +7130,8 @@ static void LocalBookInvalidateCache(NSString*bookId);
 static UIImage *LocalCoverImageCached(NSDictionary*book);
 static void DeleteLocalBook(NSDictionary*book);
 static UIImage *LocalCoverImage(NSDictionary*book);
+static NSArray *LocalBookRecords(void);
+static void SaveLocalBookRecords(NSArray*recs);
 static NSArray *ImportLocalBookFiles(NSURL*url,NSString**error);
 static NSMutableDictionary *CacheAllStates(void);
 static NSString *ChapterCacheKey(NSDictionary*book,NSDictionary*source);
@@ -7591,6 +7729,20 @@ static void AppThemeApplyGlassToButton(UIButton*b,CGFloat radius,
   return;
  }
  AppThemeApplyGlassToView(b,radius);
+}
+// 1.8.94 普通按钮统一:主题前景(卡色/玻璃)+默认文字色;
+// 只有明确选中的集数暂保留蓝底白字,不再满屏蓝按钮。
+static void AppThemeStyleButton(UIButton*b,CGFloat radius,BOOL blue){
+ if(!b)return;
+ UIButtonConfiguration*cfg=b.configuration
+  ?:[UIButtonConfiguration filledButtonConfiguration];
+ cfg.baseBackgroundColor=blue?UIColor.systemBlueColor
+  :(AppThemeCardGlass()?UIColor.clearColor:AppThemeCardColor());
+ cfg.background.backgroundColor=cfg.baseBackgroundColor;
+ cfg.baseForegroundColor=blue?UIColor.whiteColor:UIColor.labelColor;
+ b.configuration=cfg;
+ b.tintColor=blue?UIColor.whiteColor:UIColor.labelColor;
+ AppThemeApplyGlassToButton(b,radius,blue);
 }
 static UIColor *AppThemeCardColor(void){
  if(AppThemeCardGlass())return UIColor.clearColor;
@@ -11856,11 +12008,11 @@ static NSString *ProbePopupStyleDump(void){
  if(!top)return;
  dispatch_async(dispatch_get_global_queue(
    QOS_CLASS_USER_INITIATED,0),^{
-  NSMutableString*out=[NSMutableString stringWithString:
-   @"都阅探针日志 1.8.70 build720\n"];
+  NSMutableString*out=[NSMutableString stringWithFormat:
+   @"都阅探针日志 %@ build%@\n",AppVersionStr(),AppBuildStr()];
   [out appendString:CrashLogExportText()];
   NSString*path=[NSTemporaryDirectory()
-   stringByAppendingPathComponent:@"liuyue-probe-log-1.8.53.txt"];
+   stringByAppendingPathComponent:[NSString stringWithFormat:@"liuyue-probe-log-%@.txt",AppVersionStr()]];
   [out writeToFile:path atomically:YES
    encoding:NSUTF8StringEncoding error:nil];
   dispatch_async(dispatch_get_main_queue(),^{
@@ -11902,12 +12054,14 @@ static void ProbeOverlayInstall(void){
  gProbeOverlayBtn.layer.borderWidth=0;
  gProbeOverlayBtn.layer.borderColor=
    [UIColor.whiteColor colorWithAlphaComponent:0.6].CGColor;
- [gProbeOverlayBtn setTitle:@"! 1.8.70" forState:UIControlStateNormal];
+ [gProbeOverlayBtn setTitle:[@"! " stringByAppendingString:AppVersionStr()]
+   forState:UIControlStateNormal];
  [gProbeOverlayBtn setTitleColor:UIColor.whiteColor
    forState:UIControlStateNormal];
  gProbeOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gProbeOverlayBtn.accessibilityLabel=@"坐标探针顶层 1.8.70";
+ gProbeOverlayBtn.accessibilityLabel=
+   [@"坐标探针顶层 " stringByAppendingString:AppVersionStr()];
  CGRect b=gProbeWindow.bounds;
  gProbeOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2,88,38);
@@ -11927,7 +12081,8 @@ static void ProbeOverlayInstall(void){
    forState:UIControlStateNormal];
  gLogOverlayBtn.titleLabel.font=
    [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- gLogOverlayBtn.accessibilityLabel=@"探针日志导出 1.8.70";
+ gLogOverlayBtn.accessibilityLabel=
+   [@"探针日志导出 " stringByAppendingString:AppVersionStr()];
  gLogOverlayBtn.frame=CGRectMake((b.size.width-88)/2,
    (b.size.height-38)/2+44,88,38);
  gLogOverlayBtn.autoresizingMask=
@@ -11960,10 +12115,11 @@ static UIButton *MakePageProbeButton(id target,SEL action){
  b.layer.borderColor=UIColor.clearColor.CGColor;
  b.layer.zPosition=999; // 顶层，不被列表/海报/网页盖住
  b.userInteractionEnabled=YES;
- [b setTitle:@"! 1.8.70" forState:UIControlStateNormal];
+ [b setTitle:[@"! " stringByAppendingString:AppVersionStr()]
+   forState:UIControlStateNormal];
  [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
  b.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightBold];
- b.accessibilityLabel=@"坐标探针 1.8.70";
+ b.accessibilityLabel=[@"坐标探针 " stringByAppendingString:AppVersionStr()];
  [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
  b.hidden=YES; // 0.2.2 单层探针：只显顶层overlay一颗，此钮仅转发导出
  return b;
@@ -12003,7 +12159,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
                             NSString*slug,UIButton*btn){
  UIEdgeInsets safe=vc.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读%@页坐标探针 1.8.70 【%@】\n",page,ProbeScreenForm(vc)];
+ [out appendFormat:@"阅读%@页坐标探针 %@ 【%@】\n",page,AppVersionStr(),ProbeScreenForm(vc)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(vc)];
  [out appendFormat:@"page=%@ vcClass=%@ title=%@\n",page,
    NSStringFromClass(vc.class),vc.title?:@""];
@@ -12235,7 +12391,7 @@ static void ExportPageProbe(UIViewController*vc,NSString*page,
    [out appendFormat:@"downloadWebProbe:\n%@\n",wi]; }@catch(NSException*e){}
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-%@-probe-1.8.70-%@.txt",slug,ProbeScreenSlug(vc)]];
+   [NSString stringWithFormat:@"liuyue-%@-probe-%@-%@.txt",slug,AppVersionStr(),ProbeScreenSlug(vc)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -28116,7 +28272,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
  // 悬浮按钮/标题胶囊/阅读竖条的 frame 与中心，核对右栏对齐。
  UIEdgeInsets safe=self.view.safeAreaInsets;
  NSMutableString*out=[NSMutableString string];
- [out appendFormat:@"阅读页坐标探针 1.8.70 【%@】\n",ProbeScreenForm(self)];
+ [out appendFormat:@"阅读页坐标探针 %@ 【%@】\n",AppVersionStr(),ProbeScreenForm(self)];
  [out appendFormat:@"screen=%@\n",ProbeScreenForm(self)];
  [out appendFormat:@"probe138Context=%@\n",[self probe138Context]];
  [out appendFormat:@"probe138TabBar=%@\n",[self probe138TabBarState]];
@@ -28622,7 +28778,7 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
    sideCX-[self measuredNavButtonCenterX]];
  [out appendString:ProbePopupStyleDump()]; // 0.1.191 弹出样式
  NSString*path=[NSTemporaryDirectory() stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"liuyue-reader-probe-1.8.70-%@.txt",ProbeScreenSlug(self)]];
+   [NSString stringWithFormat:@"liuyue-reader-probe-%@-%@.txt",AppVersionStr(),ProbeScreenSlug(self)]];
  [out appendString:CrashLogExportText()]; // 0.2.48 闪退后探针带出崩溃日志
  [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  UIActivityViewController*share=[[UIActivityViewController alloc]
@@ -30449,6 +30605,28 @@ static NSString *EntryTypeName(NSDictionary*book,NSDictionary*src){
 static NSString *RecordKeyForEntry(NSDictionary*book,NSDictionary*src){
  return EntryIsVideo(book,src)?@"videoRecords":@"bookRecords";
 }
+// 1.9.10 合并类型单一真相:书籍/听书/漫画/视频互不合并。
+// 本地导入恒为书籍;视频表恒为视频;其余按记录标记+源类型+
+// 统一条目判定(EntryTypeName),不另开一套猜测。
+static NSDictionary *SourceForRecord(NSDictionary*r,NSString*table){
+ if([S(r[@"localId"]) length])
+  return @{@"bookSourceName":@"本地导入",@"bookSourceType":@0};
+ for(NSDictionary*cand in [Engine shared].sources)
+  if([S(cand[@"bookSourceName"]) isEqualToString:S(r[@"sourceName"])])
+   return cand;
+ return @{@"bookSourceName":S(r[@"sourceName"]),
+          @"bookSourceType":[table isEqualToString:@"videoRecords"]?@4:@0};
+}
+static NSString *RecordMergeType(NSDictionary*r,NSString*table){
+ if([S(r[@"localId"]) length])return @"小说";
+ if([table isEqualToString:@"videoRecords"]||
+    [r[@"isVideoEntry"] boolValue])return @"视频";
+ return EntryTypeName(r,SourceForRecord(r,table));
+}
+static BOOL SameMergeType(NSDictionary*a,NSString*ta,
+                          NSDictionary*b,NSString*tb){
+ return [RecordMergeType(a,ta) isEqualToString:RecordMergeType(b,tb)];
+}
 // 搜索/发现生成条目时统一打标:除条目自身字段外,原始 item 里源
 // 脚本算好的形态(_ch=movie、video_data、series_id 无 book_id、
 // movie 子对象)也认,归一化时这些字段常被规则字段丢掉。
@@ -30538,6 +30716,13 @@ static BOOL SameBook(NSDictionary*a,NSDictionary*b){
  return !aa.length||!ab.length||[aa isEqualToString:ab];
 }
 static BOOL SameRecord(NSDictionary*r,NSDictionary*book,NSDictionary*src){
+ // 1.9.10 同名异类型(书籍/听书/漫画)不是同一条,不合并/不误删;
+ // 同源同址是同一入口本身,类型复判变化仍认。
+ if(![RecordMergeType(r,nil) isEqualToString:EntryTypeName(book,src)]){
+  NSString*ru0=NormURL(r[@"bookUrl"]),*bu0=NormURL(book[@"bookUrl"]);
+  return [S(r[@"sourceName"]) isEqualToString:S(src[@"bookSourceName"])]&&
+   ru0.length&&[ru0 isEqualToString:bu0];
+ }
  if([S(r[@"sourceName"]) isEqualToString:S(src[@"bookSourceName"])]){
    NSString*ru=NormURL(r[@"bookUrl"]),*bu=NormURL(book[@"bookUrl"]);
    if(ru.length&&[ru isEqualToString:bu])return YES;
@@ -30551,21 +30736,265 @@ static BOOL SameRecordStrict(NSDictionary*r,NSDictionary*book,NSDictionary*src){
   return NO;
  NSString*ru=NormURL(r[@"bookUrl"]),*bu=NormURL(book[@"bookUrl"]);
  if(ru.length&&bu.length)return [ru isEqualToString:bu];
- return [NormKey(r[@"name"]) isEqualToString:NormKey(book[@"name"])]&&
+ return [RecordMergeType(r,nil) isEqualToString:EntryTypeName(book,src)]&&
+        [NormKey(r[@"name"]) isEqualToString:NormKey(book[@"name"])]&&
         NormKey(r[@"name"]).length>0;
 }
+// 1.9.14 已合并入口也是同一条:手动合并后另一源入口只挂在保留条
+// altSources里,保留条本身作者与该源不一致时SameRecord认不出,
+// 再从该源点进会误判未加入并重新建一条(视频页合并后仍两个)。
+// 统一判定:主入口命中,或altSources里有同源同址同类型入口。
+static BOOL RecordHasAltEntry(NSDictionary*r,NSDictionary*book,
+                              NSDictionary*src){
+ NSString*sn=S(src[@"bookSourceName"]);
+ if(!sn.length)sn=S(book[@"sourceName"]);
+ NSString*url=NormURL(book[@"bookUrl"]);
+ if(!sn.length||!url.length)return NO;
+ // 镜像域名会变(懂片):同源+同名+路径相同也认同一入口,不只认全址
+ NSString*(^urlPath)(NSString*)=^(NSString*u){
+  NSURL*nu=[NSURL URLWithString:u];
+  if(!nu.path.length)return @"";
+  return nu.query.length?[NSString stringWithFormat:@"%@?%@",
+    nu.path,nu.query]:nu.path;
+ };
+ NSString*bp=urlPath(url);
+ for(NSDictionary*e in [r[@"altSources"] isKindOfClass:NSArray.class]
+       ?r[@"altSources"]:@[]){
+  BOOL sameUrl=[NormURL(e[@"bookUrl"]) isEqualToString:url];
+  BOOL samePath=bp.length>1&&[urlPath(NormURL(e[@"bookUrl"]))
+    isEqualToString:bp]&&
+    [NormKey(e[@"name"]) isEqualToString:NormKey(book[@"name"])]&&
+    NormKey(book[@"name"]).length>0;
+  if(![S(e[@"sourceName"]) isEqualToString:sn]||
+     !(sameUrl||samePath))continue;
+  // 同类型才认(异类型旧入口不串):记录或入口任一与当前条目同类型
+  return [RecordMergeType(r,nil) isEqualToString:EntryTypeName(book,src)]||
+         [RecordMergeType(e,nil) isEqualToString:EntryTypeName(book,src)];
+ }
+ return NO;
+}
+static BOOL RecordMatchesEntry(NSDictionary*r,NSDictionary*book,
+                               NSDictionary*src,BOOL strict){
+ return (strict?SameRecordStrict(r,book,src):SameRecord(r,book,src))||
+        RecordHasAltEntry(r,book,src);
+}
+
+// 1.9.1 多源入口补记:一条库记录挂多个已知源入口(altSources),
+// 当前入口仍是记录本身(sourceName+bookUrl)。加入时记当前+聚合组,
+// 之后在别的源点进同片顺手补记该入口——只记遇到的,零额外请求,
+// 不为库内每部片逐源验证。换源名单来自记录攒下的入口。
+static NSDictionary *AltEntryStored(NSDictionary*book,NSDictionary*src){
+ if(!book||[S(book[@"localId"]) length])return nil;
+ NSString*sn=S(src[@"bookSourceName"]);
+ if(!sn.length)sn=S(book[@"sourceName"]);
+ if(!sn.length||!S(book[@"bookUrl"]).length)return nil;
+ NSMutableDictionary*e=[NSMutableDictionary dictionary];
+ for(NSString*k in @[@"name",@"author",@"cover",@"bookUrl",@"intro",
+                     @"kind",@"lastChapter",@"wordCount",@"chapterCount"])
+   e[k]=S(book[k]);
+ e[@"sourceName"]=sn;
+ for(NSString*k in @[@"isVideoEntry",@"isAudioEntry",@"isComicEntry"])
+   if([book[k] boolValue])e[k]=@YES;
+ return e;
+}
+static NSString *AltEntryKey(NSDictionary*e){
+ return [NSString stringWithFormat:@"%@|%@",
+  S(e[@"sourceName"]),NormURL(e[@"bookUrl"])];
+}
+// 合并入口名单:同源同址去重,空字段用后到的补齐,上限24防膨胀
+static NSArray *MergeAltStored(NSArray*existing,NSArray*incoming){
+ NSMutableArray*out=[NSMutableArray array];
+ NSMutableDictionary*byKey=[NSMutableDictionary dictionary];
+ for(NSArray*list in @[existing?:@[],incoming?:@[]])
+  for(id item in list){
+   if(![item isKindOfClass:NSDictionary.class])continue;
+   NSDictionary*e=item;
+   if(!S(e[@"sourceName"]).length||!S(e[@"bookUrl"]).length)continue;
+   NSString*k=AltEntryKey(e);
+   NSMutableDictionary*hit=byKey[k];
+   if(!hit){
+    if(out.count>=24)continue;
+    hit=[NSMutableDictionary dictionaryWithDictionary:e];
+    byKey[k]=hit; [out addObject:hit];
+   }else for(NSString*f in e)
+    if(![S(hit[f]) length]&&[S(e[f]) length])hit[f]=e[f];
+  }
+ return out;
+}
+// 记录的全部已知入口:当前入口(记录本身)+已补记的 altSources
+static NSArray *StoredAltsForRecord(NSDictionary*r){
+ NSDictionary*primary=AltEntryStored(r,
+  @{@"bookSourceName":S(r[@"sourceName"])});
+ return MergeAltStored(primary?@[primary]:@[],
+                       [r[@"altSources"] isKindOfClass:NSArray.class]
+                        ?r[@"altSources"]:@[]);
+}
+// 1.9.10 本地合并记录:在线入口挂在本地记录 altSources 里,
+// 默认展示/打开本地,点换源才切在线;本地入口恒排第一。
+static NSDictionary *LocalRecordById(NSString*localId){
+ if(!localId.length)return nil;
+ for(NSDictionary*r in LocalBookRecords())
+  if([S(r[@"localId"]) isEqualToString:localId])return r;
+ return nil;
+}
+static NSDictionary *LocalRecordWithAlt(NSDictionary*book,NSDictionary*src){
+ if(!book||[S(book[@"localId"]) length])return nil;
+ NSString*sn=S(src[@"bookSourceName"]);
+ if(!sn.length)sn=S(book[@"sourceName"]);
+ NSString*url=NormURL(book[@"bookUrl"]);
+ if(!sn.length||!url.length)return nil;
+ for(NSDictionary*r in LocalBookRecords())
+  for(NSDictionary*e in [r[@"altSources"] isKindOfClass:NSArray.class]
+        ?r[@"altSources"]:@[])
+   if([S(e[@"sourceName"]) isEqualToString:sn]&&
+      [NormURL(e[@"bookUrl"]) isEqualToString:url])return r;
+ return nil;
+}
+// 已知入口 -> 换源用的条目(book dict + source),当前/本地入口排第一
+static NSArray *AlternativesForRecord(NSDictionary*r,BOOL isVideo){
+ NSMutableArray*out=[NSMutableArray array];
+ NSString*rtype=RecordMergeType(r,isVideo?@"videoRecords":@"bookRecords");
+ if([S(r[@"localId"]) length]){
+  NSMutableDictionary*lb=[r mutableCopy];
+  lb[@"source"]=@{@"bookSourceName":@"本地导入",@"bookSourceType":@0};
+  [out addObject:lb];
+ }
+ NSString*curKey=AltEntryKey(@{@"sourceName":S(r[@"sourceName"]),
+                                @"bookUrl":S(r[@"bookUrl"])});
+ for(NSDictionary*e in StoredAltsForRecord(r)){
+  if([S(e[@"localId"]) length])continue;
+  if(![RecordMergeType(e,isVideo?@"videoRecords":@"bookRecords")
+        isEqualToString:rtype])continue; // 异类型旧入口不进换源名单
+  NSDictionary*src=nil;
+  for(NSDictionary*cand in [Engine shared].sources)
+   if([S(cand[@"bookSourceName"]) isEqualToString:S(e[@"sourceName"])])
+    { src=cand; break; }
+  if(!src)src=@{@"bookSourceName":S(e[@"sourceName"]),
+                @"bookSourceType":isVideo?@4:@0};
+  NSMutableDictionary*b=[NSMutableDictionary dictionary];
+  for(NSString*k in @[@"name",@"author",@"cover",@"bookUrl",@"intro",
+                      @"kind",@"lastChapter",@"wordCount",@"chapterCount",
+                      @"isVideoEntry",@"isAudioEntry",@"isComicEntry"])
+   if(e[k])b[k]=e[k];
+  if(![S(b[@"name"]) length])b[@"name"]=S(r[@"name"]);
+  b[@"source"]=src;
+  if([AltEntryKey(e) isEqualToString:curKey])[out insertObject:b atIndex:0];
+  else [out addObject:b];
+ }
+ return out;
+}
+// 1.9.10 异类型同名不补记:书籍/听书/漫画/视频只同类型合并
+static BOOL AltCategoryOK(NSDictionary*r,NSDictionary*book,NSDictionary*src){
+ return [RecordMergeType(r,nil) isEqualToString:EntryTypeName(book,src)];
+}
+// 本地合并记录补记在线入口(只同类型),返回本地优先的换源名单
+static NSArray *RememberLocalAlts(NSDictionary*localRec,
+                                  NSDictionary*book,NSDictionary*src,
+                                  NSArray*alternatives){
+ NSMutableArray*incoming=[NSMutableArray array];
+ NSDictionary*cur=AltEntryStored(book,src);
+ if(cur&&AltCategoryOK(localRec,book,src))[incoming addObject:cur];
+ for(NSDictionary*e in alternatives?:@[]){
+  if([S(e[@"localId"]) length])continue;
+  NSDictionary*st=AltEntryStored(e,e[@"source"]);
+  if(st&&[RecordMergeType(st,@"bookRecords")
+           isEqualToString:RecordMergeType(localRec,nil)])
+   [incoming addObject:st];
+ }
+ NSArray*merged=MergeAltStored(StoredAltsForRecord(localRec),incoming);
+ NSDictionary*r=localRec;
+ if(![merged isEqualToArray:StoredAltsForRecord(localRec)]){
+  NSMutableArray*out=[NSMutableArray array];
+  for(NSDictionary*x in LocalBookRecords()){
+   if([S(x[@"localId"]) isEqualToString:S(localRec[@"localId"])]){
+    NSMutableDictionary*m=[x mutableCopy];
+    m[@"altSources"]=merged; r=m; [out addObject:m];
+   }else[out addObject:x];
+  }
+  SaveLocalBookRecords(out);
+  CrashLogWrite([NSString stringWithFormat:
+   @"ALT remember-local src=%@ count=%lu name=%@",
+   S(src[@"bookSourceName"]),(unsigned long)merged.count,
+   ProbeSafeText(S(localRec[@"name"]))]);
+ }
+ return AlternativesForRecord(r,NO);
+}
+// 点进详情时补记:已在库则把当前入口+随身候选组并入记录(有变化才写盘),
+// 并返回记录攒下的全部入口给换源按钮;不在库原样返回,不建记录、不发请求
+static NSArray *RememberAltSources(NSDictionary*book,NSDictionary*src,
+                                   NSArray*alternatives){
+ if(!book||!src)return alternatives;
+ if([S(book[@"localId"]) length]){
+  NSDictionary*lr=LocalRecordById(S(book[@"localId"]))?:book;
+  return AlternativesForRecord(lr,NO); // 默认本地,换源名单含在线
+ }
+ { NSDictionary*lr=LocalRecordWithAlt(book,src);
+   if(lr)return RememberLocalAlts(lr,book,src,alternatives); }
+ NSString*key=RecordKeyForEntry(book,src);
+ NSString*other=[key isEqualToString:@"videoRecords"]
+  ?@"bookRecords":@"videoRecords";
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ for(NSString*table in @[key,other]){
+  NSArray*all=[ud arrayForKey:table]?:@[];
+  for(NSUInteger i=0;i<all.count;i++){
+   NSDictionary*r=all[i];
+   BOOL hit=RecordMatchesEntry(r,book,src,![table isEqualToString:key]);
+   if(!hit||!AltCategoryOK(r,book,src))continue;
+   NSMutableArray*incoming=[NSMutableArray array];
+   NSDictionary*cur=AltEntryStored(book,src);
+   if(cur)[incoming addObject:cur];
+   for(NSDictionary*e in alternatives?:@[]){
+    if([S(e[@"localId"]) length])continue;
+    NSDictionary*st=AltEntryStored(e,e[@"source"]);
+    if(st&&[RecordMergeType(st,table)
+             isEqualToString:RecordMergeType(r,table)])
+     [incoming addObject:st];
+   }
+   NSArray*merged=MergeAltStored(StoredAltsForRecord(r),incoming);
+   if(![merged isEqualToArray:StoredAltsForRecord(r)]){
+    NSMutableArray*out=[all mutableCopy];
+    NSMutableDictionary*m=[r mutableCopy];
+    m[@"altSources"]=merged;
+    out[i]=m;
+    [ud setObject:out forKey:table];
+    CrashLogWrite([NSString stringWithFormat:
+     @"ALT remember src=%@ count=%lu name=%@",
+     S(src[@"bookSourceName"]),(unsigned long)merged.count,
+     ProbeSafeText(S(book[@"name"]))]);
+    r=m;
+   }
+   return AlternativesForRecord(r,[table isEqualToString:@"videoRecords"]);
+  }
+ }
+ return alternatives;
+}
 static BOOL InShelf(NSDictionary*book,NSDictionary*src){
+ if([S(book[@"localId"]) length])
+  return LocalRecordById(S(book[@"localId"]))!=nil;
+ if(LocalRecordWithAlt(book,src))return YES; // 已并入本地记录
  NSString*key=RecordKeyForEntry(book,src);
  NSString*other=[key isEqualToString:@"videoRecords"]
   ?@"bookRecords":@"videoRecords";
  for(NSDictionary*r in [[NSUserDefaults standardUserDefaults] arrayForKey:key]?:@[])
-   if(SameRecord(r,book,src))return YES;
+   if(RecordMatchesEntry(r,book,src,NO))return YES;
  // 误存进另一表的旧记录也算已加入(详情复判后按钮不假装未加入)
  for(NSDictionary*r in [[NSUserDefaults standardUserDefaults] arrayForKey:other]?:@[])
-   if(SameRecordStrict(r,book,src))return YES;
+   if(RecordMatchesEntry(r,book,src,YES))return YES;
  return NO;
 }
-static void SaveRecord(NSDictionary*book,NSDictionary*src){
+static void SaveRecordWithAlts(NSDictionary*book,NSDictionary*src,NSArray*alternatives){
+ if([S(book[@"localId"]) length])return; // 本地不建在线表记录
+ // 1.9.10 已合并进本地:换源切在线只更新本地记录的入口名单,
+ // 不再建在线记录与本地重复展示;书架默认仍是本地一条。
+ { NSDictionary*lr=LocalRecordWithAlt(book,src);
+   if(!lr)for(NSDictionary*e in alternatives?:@[])
+     if([S(e[@"localId"]) length]){
+      lr=LocalRecordById(S(e[@"localId"])); if(lr)break; }
+   if(lr&&[RecordMergeType(lr,nil)
+            isEqualToString:EntryTypeName(book,src)]){
+    (void)RememberLocalAlts(lr,book,src,alternatives);
+    return;
+   } }
  NSString*key=RecordKeyForEntry(book,src);
  NSString*other=[key isEqualToString:@"videoRecords"]
   ?@"bookRecords":@"videoRecords";
@@ -30594,8 +31023,12 @@ static void SaveRecord(NSDictionary*book,NSDictionary*src){
  }
  NSMutableArray*keep=[NSMutableArray array];
  NSDictionary*best=nil;
+ NSMutableArray*altStored=[NSMutableArray array];
+ NSMutableArray*oldRecs=[NSMutableArray array];
  for(NSDictionary*r in a){
-   if(SameRecord(r,book,src)){ best=NewerProgress(best,BestProgressForRecord(r));
+   if(RecordMatchesEntry(r,book,src,NO)){ best=NewerProgress(best,BestProgressForRecord(r));
+     [altStored addObjectsFromArray:StoredAltsForRecord(r)];
+     [oldRecs addObject:r];
      // 已有分组优先于听书默认分类,用户手动分的组不被默认覆盖
      if([S(r[@"group"]) length]&&
         (![S(rec[@"group"]) length]||
@@ -30604,26 +31037,113 @@ static void SaveRecord(NSDictionary*book,NSDictionary*src){
       rec[@"group"]=S(r[@"group"]); }
    else [keep addObject:r];
  }
+ // 1.9.1 入口名单随记录走:旧入口+当前入口+聚合候选组一并记下
+ {
+  NSMutableArray*incoming=[NSMutableArray array];
+  NSDictionary*cur=AltEntryStored(book,src);
+  if(cur)[incoming addObject:cur];
+  for(NSDictionary*e in alternatives?:@[]){
+   if([S(e[@"localId"]) length])continue;
+   NSDictionary*st=AltEntryStored(e,e[@"source"]);
+   if(st&&[RecordMergeType(st,key)
+            isEqualToString:EntryTypeName(book,src)])
+    [incoming addObject:st];
+  }
+  NSArray*merged=MergeAltStored(altStored,incoming);
+  if(merged.count)rec[@"altSources"]=merged;
+ }
  [keep insertObject:rec atIndex:0];
  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
  [ud setObject:keep forKey:key];
  // 同一条误存另一表的旧副本清掉,不两边各一份
  NSMutableArray*otherKeep=[NSMutableArray array];
  for(NSDictionary*r in [ud arrayForKey:other]?:@[]){
-  if(SameRecordStrict(r,book,src)){
+  if(RecordMatchesEntry(r,book,src,YES)){
    best=NewerProgress(best,BestProgressForRecord(r));
+   [altStored addObjectsFromArray:StoredAltsForRecord(r)];
+   [oldRecs addObject:r];
    if(![S(rec[@"group"]) length]&&[S(r[@"group"]) length]){
     rec[@"group"]=S(r[@"group"]); [ud setObject:keep forKey:key]; }
   } else [otherKeep addObject:r];
  }
  [ud setObject:otherKeep forKey:other];
  if(best)[ud setObject:best forKey:ProgressKey(book,src)];
+ // 1.9.1 换源切当前入口时视频/听书分秒进度跟过去(取最新,不覆盖更新的)
+ for(NSString*kind in @[@"video",@"audio"]){
+  NSString*idv=[S(book[@"bookUrl"]) length]?S(book[@"bookUrl"])
+   :[NSString stringWithFormat:@"%@|%@",S(book[@"name"]),S(book[@"author"])];
+  NSString*newKey=[NSString stringWithFormat:@"liuyue.%@.progress.%@|%@",
+   kind,S(src[@"bookSourceName"]),idv];
+  NSDictionary*curP=[ud dictionaryForKey:newKey];
+  for(NSDictionary*r in oldRecs){
+   NSString*oidv=[S(r[@"bookUrl"]) length]?S(r[@"bookUrl"])
+    :[NSString stringWithFormat:@"%@|%@",S(r[@"name"]),S(r[@"author"])];
+   NSString*oldKey=[NSString stringWithFormat:@"liuyue.%@.progress.%@|%@",
+    kind,S(r[@"sourceName"]),oidv];
+   if([oldKey isEqualToString:newKey])continue;
+   NSDictionary*oldP=[ud dictionaryForKey:oldKey];
+   if(oldP&&(!curP||[oldP[@"time"] doubleValue]>[curP[@"time"] doubleValue])){
+    [ud setObject:oldP forKey:newKey]; curP=oldP;
+   }
+  }
+ }
+}
+static void SaveRecord(NSDictionary*book,NSDictionary*src){
+ SaveRecordWithAlts(book,src,nil);
 }
 static void RemoveRecord(NSDictionary*book,NSDictionary*src){
+ // 在线入口已并入本地:移出只摘该在线入口,本地书保留
+ { NSDictionary*lr=LocalRecordWithAlt(book,src);
+   if(lr){
+    NSString*sn=S(src[@"bookSourceName"]);
+    if(!sn.length)sn=S(book[@"sourceName"]);
+    NSString*url=NormURL(book[@"bookUrl"]);
+    NSMutableArray*out=[NSMutableArray array];
+    for(NSDictionary*x in LocalBookRecords()){
+     if([S(x[@"localId"]) isEqualToString:S(lr[@"localId"])]){
+      NSMutableDictionary*m=[x mutableCopy];
+      NSMutableArray*alts=[NSMutableArray array];
+      for(NSDictionary*e in [x[@"altSources"]
+            isKindOfClass:NSArray.class]?x[@"altSources"]:@[])
+       if(!([S(e[@"sourceName"]) isEqualToString:sn]&&
+            [NormURL(e[@"bookUrl"]) isEqualToString:url]))
+        [alts addObject:e];
+      if(alts.count)m[@"altSources"]=alts;
+      else[m removeObjectForKey:@"altSources"];
+      [out addObject:m];
+     }else[out addObject:x];
+    }
+    SaveLocalBookRecords(out);
+   } }
  NSString*key=RecordKeyForEntry(book,src);
  NSString*other=[key isEqualToString:@"videoRecords"]
   ?@"bookRecords":@"videoRecords";
  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ // 1.9.14 当前入口只是已合并的alt入口(非主入口):移出只摘该入口,
+ // 保留条与其余入口不动,口径同本地合并记录。
+ { NSString*sn=S(src[@"bookSourceName"]);
+   if(!sn.length)sn=S(book[@"sourceName"]);
+   NSString*url=NormURL(book[@"bookUrl"]);
+   for(NSString*table in @[key,other]){
+    NSMutableArray*out=[NSMutableArray array]; BOOL changed=NO;
+    for(NSDictionary*r in [ud arrayForKey:table]?:@[]){
+     BOOL primary=[S(r[@"sourceName"]) isEqualToString:sn]&&
+       url.length&&[NormURL(r[@"bookUrl"]) isEqualToString:url];
+     if(!primary&&RecordHasAltEntry(r,book,src)){
+      NSMutableDictionary*m=[r mutableCopy];
+      NSMutableArray*alts=[NSMutableArray array];
+      for(NSDictionary*e in [r[@"altSources"] isKindOfClass:NSArray.class]
+            ?r[@"altSources"]:@[])
+       if(!([S(e[@"sourceName"]) isEqualToString:sn]&&
+            [NormURL(e[@"bookUrl"]) isEqualToString:url]))
+        [alts addObject:e];
+      if(alts.count)m[@"altSources"]=alts;
+      else[m removeObjectForKey:@"altSources"];
+      [out addObject:m]; changed=YES;
+     }else[out addObject:r];
+    }
+    if(changed)[ud setObject:out forKey:table];
+   } }
  NSMutableArray*keep=[NSMutableArray array];
  for(NSDictionary*r in [ud arrayForKey:key]?:@[])
    if(!SameRecord(r,book,src))[keep addObject:r];
@@ -30638,7 +31158,64 @@ static void RemoveRecord(NSDictionary*book,NSDictionary*src){
 // 误存书架的记录当场迁到视频表(进度键不变,分组保留)。
 static void UpdateRecordChapterCount(NSDictionary*book,NSDictionary*src,NSUInteger count,NSDictionary*meta){
  if(!count)return;
+ // 在线入口并在本地记录里:章数回写该入口,不另建在线记录
+ { NSDictionary*lr=LocalRecordWithAlt(book,src);
+   if(lr){
+    NSString*sn=S(src[@"bookSourceName"]);
+    if(!sn.length)sn=S(book[@"sourceName"]);
+    NSString*url=NormURL(book[@"bookUrl"]);
+    NSMutableArray*out=[NSMutableArray array]; BOOL changed=NO;
+    for(NSDictionary*x in LocalBookRecords()){
+     if([S(x[@"localId"]) isEqualToString:S(lr[@"localId"])]){
+      NSMutableDictionary*m=[x mutableCopy];
+      NSMutableArray*alts=[NSMutableArray array];
+      for(NSDictionary*e in [x[@"altSources"]
+            isKindOfClass:NSArray.class]?x[@"altSources"]:@[]){
+       if([S(e[@"sourceName"]) isEqualToString:sn]&&
+          [NormURL(e[@"bookUrl"]) isEqualToString:url]){
+        NSMutableDictionary*em=[e mutableCopy];
+        em[@"chapterCount"]=[NSString stringWithFormat:@"%lu",
+          (unsigned long)count];
+        for(NSString*f in @[@"lastChapter",@"wordCount",@"kind"])
+         if([S(meta[f]) length])em[f]=meta[f];
+        [alts addObject:em]; changed=YES;
+       }else[alts addObject:e];
+      }
+      m[@"altSources"]=alts; [out addObject:m];
+     }else[out addObject:x];
+    }
+    if(changed)SaveLocalBookRecords(out);
+   } }
  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ // 1.9.14 当前入口是已合并alt入口:章数回写该入口,不改保留条主入口
+ { NSString*sn=S(src[@"bookSourceName"]);
+   if(!sn.length)sn=S(book[@"sourceName"]);
+   NSString*url=NormURL(book[@"bookUrl"]);
+   for(NSString*table in @[@"bookRecords",@"videoRecords"]){
+    NSMutableArray*out=[NSMutableArray array]; BOOL changed=NO;
+    for(NSDictionary*r in [ud arrayForKey:table]?:@[]){
+     BOOL primary=[S(r[@"sourceName"]) isEqualToString:sn]&&
+       url.length&&[NormURL(r[@"bookUrl"]) isEqualToString:url];
+     if(!primary&&RecordHasAltEntry(r,book,src)){
+      NSMutableDictionary*m=[r mutableCopy];
+      NSMutableArray*alts=[NSMutableArray array];
+      for(NSDictionary*e in [r[@"altSources"] isKindOfClass:NSArray.class]
+            ?r[@"altSources"]:@[]){
+       if([S(e[@"sourceName"]) isEqualToString:sn]&&
+          [NormURL(e[@"bookUrl"]) isEqualToString:url]){
+        NSMutableDictionary*em=[e mutableCopy];
+        em[@"chapterCount"]=[NSString stringWithFormat:@"%lu",
+          (unsigned long)count];
+        for(NSString*f in @[@"lastChapter",@"wordCount",@"kind"])
+         if([S(meta[f]) length])em[f]=meta[f];
+        [alts addObject:em]; changed=YES;
+       }else[alts addObject:e];
+      }
+      m[@"altSources"]=alts; [out addObject:m];
+     }else[out addObject:r];
+    }
+    if(changed)[ud setObject:out forKey:table];
+   } }
  NSString*reason=EntryVideoReasonMeta(book,src,meta);
  NSString*target=reason?@"videoRecords":@"bookRecords";
  NSDictionary*moved=nil;
@@ -30693,17 +31270,30 @@ static NSDictionary *LoadProgress(NSDictionary*book,NSDictionary*src){
 }
 // 1.8.69 视频/听书进度显示:第几集+该集已看分钟(sec实存,无分秒只写集数不造假)
 static NSString *EpisodeProgressText(NSDictionary*book,NSDictionary*src,
- NSInteger idx,BOOL audio){
+ NSInteger idx,BOOL audio,NSArray*chs){
+ // 1.8.74 集号按组内序号:有目录按组内位置,无目录(列表页)
+ // 解析已存集名「第N集」;旧版存的全局下标1214不再显1215集。
+ // 分钟跨线路共用:分秒记录与当前集同组内序号即认。
+ NSDictionary*prog=LoadProgress(book,src);
+ NSInteger epNo=-1;
+ NSInteger ord=EpisodeOrdinalOf(chs,idx);
+ if(ord>=0)epNo=ord+1;
+ if(epNo<0)epNo=EpisodeNumberFromName(S(prog[@"name"]));
+ if(epNo<0&&idx>=0&&idx<(NSInteger)chs.count)
+  epNo=EpisodeNumberFromName(S(chs[idx][@"name"]));
+ if(epNo<0)epNo=idx+1;
  NSString*idv=[S(book[@"bookUrl"]) length]?S(book[@"bookUrl"]):
   [NSString stringWithFormat:@"%@|%@",S(book[@"name"]),S(book[@"author"])];
  NSString*key=[NSString stringWithFormat:@"liuyue.%@.progress.%@|%@",
   audio?@"audio":@"video",S(src[@"bookSourceName"]),idv];
  NSDictionary*d=[[NSUserDefaults standardUserDefaults] dictionaryForKey:key];
- if(d&&[d[@"index"] integerValue]==idx&&d[@"sec"]){
+ BOOL sameEp=d&&([d[@"index"] integerValue]==idx||
+  (ord>=0&&EpisodeOrdinalOf(chs,[d[@"index"] integerValue])==ord));
+ if(sameEp&&d[@"sec"]){
   long mins=(long)([d[@"sec"] doubleValue]/60.0);
-  return [NSString stringWithFormat:@"第%ld集 · %ld分钟",(long)(idx+1),mins];
+  return [NSString stringWithFormat:@"第%ld集 · %ld分钟",(long)epNo,mins];
  }
- return [NSString stringWithFormat:@"第%ld集",(long)(idx+1)];
+ return [NSString stringWithFormat:@"第%ld集",(long)epNo];
 }
 static void SaveProgressUnified(NSDictionary*book,NSDictionary*src,
  NSInteger idx,NSString*name,NSInteger total,double fraction,
@@ -30718,12 +31308,25 @@ static void SaveProgressUnified(NSDictionary*book,NSDictionary*src,
    pages=[old[@"pages"] integerValue];
   }else{ page=0; pages=-1; }
  }
- [[NSUserDefaults standardUserDefaults] setObject:
-  @{@"index":@(idx),@"name":name?:@"",@"total":@(total),
+ NSDictionary*prog=@{@"index":@(idx),@"name":name?:@"",@"total":@(total),
     @"time":@([[NSDate date] timeIntervalSince1970]),
     @"fraction":@(MIN(1,MAX(0,fraction))),
-    @"page":@(MAX(0,page)),@"pages":@(pages)}
-  forKey:ProgressKey(book,src)];
+    @"page":@(MAX(0,page)),@"pages":@(pages)};
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ [ud setObject:prog forKey:ProgressKey(book,src)];
+ // 1.9.10 本地合并记录进度统一:本地读/在线读都同步到
+ // 本地键与各在线入口键,书架默认本地卡与换源在线都不丢进度
+ { NSDictionary*lr=[S(book[@"localId"]) length]
+     ?LocalRecordById(S(book[@"localId"])):LocalRecordWithAlt(book,src);
+   if(lr){
+    NSDictionary*lsrc=@{@"bookSourceName":@"本地导入"};
+    [ud setObject:prog forKey:ProgressKey(lr,lsrc)];
+    for(NSDictionary*e in [lr[@"altSources"]
+          isKindOfClass:NSArray.class]?lr[@"altSources"]:@[]){
+     NSDictionary*es=@{@"bookSourceName":S(e[@"sourceName"])};
+     [ud setObject:prog forKey:ProgressKey(e,es)];
+    }
+   } }
 }
 // 一条记录可能对应多个进度键（bookUrl 键 / 书名|作者键，换源或旧版本遗留），全部收集
 static NSArray *ProgressKeysForRecord(NSDictionary*r){
@@ -30760,20 +31363,49 @@ static void MergeDuplicateRecords(NSString*key){
  for(NSDictionary*r in all){
    NSMutableDictionary*hit=nil;
    for(NSMutableDictionary*k in keep)
-     if(SameBook(k,r)||([S(k[@"sourceName"]) isEqualToString:S(r[@"sourceName"])]&&
-        NormURL(k[@"bookUrl"]).length&&[NormURL(k[@"bookUrl"]) isEqualToString:NormURL(r[@"bookUrl"])])){hit=k;break;}
+     if(SameMergeType(k,key,r,key)&&
+        (SameBook(k,r)||([S(k[@"sourceName"]) isEqualToString:S(r[@"sourceName"])]&&
+        NormURL(k[@"bookUrl"]).length&&[NormURL(k[@"bookUrl"]) isEqualToString:NormURL(r[@"bookUrl"])])||
+        // 1.9.14 一条的主入口挂在另一条altSources里=已手动合并过
+        // 又被旧版重新建出的重复条,启动时并回一条
+        RecordHasAltEntry(k,r,@{@"bookSourceName":S(r[@"sourceName"])})||
+        RecordHasAltEntry(r,k,@{@"bookSourceName":S(k[@"sourceName"])}))){hit=k;break;}
    if(!hit){ [keep addObject:[r mutableCopy]]; continue; }
    changed=YES;
    for(NSString*f in r) if(![S(hit[f]) length]&&[S(r[f]) length])hit[f]=r[f];
    if([S(r[@"intro"]) length]>[S(hit[@"intro"]) length])hit[@"intro"]=r[@"intro"];
+   { NSMutableArray*alts=[NSMutableArray array];
+     for(NSDictionary*e in MergeAltStored(StoredAltsForRecord(hit),
+                                          StoredAltsForRecord(r)))
+      if([RecordMergeType(e,key) isEqualToString:RecordMergeType(hit,key)])
+       [alts addObject:e];
+     if(alts.count)hit[@"altSources"]=alts;
+     else[hit removeObjectForKey:@"altSources"]; }
    NSDictionary*best=NewerProgress(BestProgressForRecord(hit),BestProgressForRecord(r));
+   for(NSDictionary*e in hit[@"altSources"]?:@[])
+     best=NewerProgress(best,BestProgressForRecord(e));
    if(best){
      NSDictionary*src=@{@"bookSourceName":hit[@"sourceName"]?:@""};
      [ud setObject:best forKey:ProgressKey(hit,src)];
+     // 统一进度同步到各入口键,换源/列表显示不各走各的
+     for(NSDictionary*e in hit[@"altSources"]?:@[]){
+       NSDictionary*es=@{@"bookSourceName":S(e[@"sourceName"])};
+       [ud setObject:best forKey:ProgressKey(e,es)];
+     }
+     CrashLogWrite([NSString stringWithFormat:
+      @"MERGE dup-cleanup key=%@ name=%@ alts=%lu",key,
+      ProbeSafeText(S(hit[@"name"])),
+      (unsigned long)[hit[@"altSources"] count]]);
    }
    for(NSString*k in ProgressKeysForRecord(r)){
      NSDictionary*src=@{@"bookSourceName":hit[@"sourceName"]?:@""};
-     if(![k isEqualToString:ProgressKey(hit,src)])[ud removeObjectForKey:k];
+     BOOL isAltKey=NO;
+     for(NSDictionary*e in hit[@"altSources"]?:@[]){
+       NSDictionary*es=@{@"bookSourceName":S(e[@"sourceName"])};
+       if([k isEqualToString:ProgressKey(e,es)])isAltKey=YES;
+     }
+     if(!isAltKey&&![k isEqualToString:ProgressKey(hit,src)])
+       [ud removeObjectForKey:k];
    }
  }
  if(changed)[ud setObject:keep forKey:key];
@@ -30781,6 +31413,164 @@ static void MergeDuplicateRecords(NSString*key){
 static void MergeAllDuplicateRecords(void){
  MergeDuplicateRecords(@"bookRecords");
  MergeDuplicateRecords(@"videoRecords");
+}
+// 1.9.7 手动合并:由用户长按/整理指定合并。1.9.10 只同类型
+// 合并(书籍/听书/漫画/视频互不并);本地+在线合并后默认
+// 展示/打开本地,在线入口进altSources点换源才切在线。
+// 按存储身份定位并复核,防菜单期间记录变动串条。
+static NSString *RecordStoredKey(NSDictionary*r){
+ return [NSString stringWithFormat:@"%@|%@|%@|%@",S(r[@"sourceName"]),
+  S(r[@"bookUrl"]),S(r[@"name"]),S(r[@"author"])];
+}
+static NSString *MergeRecordIdentity(NSDictionary*r){
+ if([S(r[@"localId"]) length])
+  return [@"local:" stringByAppendingString:S(r[@"localId"])];
+ return RecordStoredKey(r);
+}
+static NSString *MergeRecordTable(NSDictionary*r,NSString*fallback){
+ return [S(r[@"localId"]) length]?@"localBookRecords":fallback;
+}
+static NSMutableArray *MergeLoadTable(NSString*table){
+ if([table isEqualToString:@"localBookRecords"])
+  return [LocalBookRecords() mutableCopy]?:[NSMutableArray array];
+ return [[[NSUserDefaults standardUserDefaults] arrayForKey:table]
+          mutableCopy]?:[NSMutableArray array];
+}
+static void MergeSaveTable(NSString*table,NSArray*all){
+ if([table isEqualToString:@"localBookRecords"])
+  SaveLocalBookRecords(all);
+ else [[NSUserDefaults standardUserDefaults] setObject:all forKey:table];
+}
+static BOOL MergeRecordsManual(NSString*fromTable,NSString*fromKey,
+                               NSString*toTable,NSString*toKey){
+ if([fromTable isEqualToString:toTable]&&
+    [fromKey isEqualToString:toKey])return NO;
+ NSMutableArray*fromAll=MergeLoadTable(fromTable);
+ NSMutableArray*toAll=[fromTable isEqualToString:toTable]
+  ?fromAll:MergeLoadTable(toTable);
+ NSInteger fromIdx=-1,toIdx=-1;
+ for(NSUInteger i=0;i<fromAll.count;i++)
+  if([MergeRecordIdentity(fromAll[i]) isEqualToString:fromKey])
+   { fromIdx=(NSInteger)i; break; }
+ for(NSUInteger i=0;i<toAll.count;i++)
+  if([MergeRecordIdentity(toAll[i]) isEqualToString:toKey])
+   { toIdx=(NSInteger)i; break; }
+ if(fromIdx<0||toIdx<0)return NO;
+ NSDictionary*from=fromAll[fromIdx],*to=toAll[toIdx];
+ if(!SameMergeType(from,fromTable,to,toTable))return NO;
+ // 本地优先:一本地一在线时保留条恒为本地,不管合并方向
+ BOOL fromLocal=[S(from[@"localId"]) length]>0;
+ BOOL toLocal=[S(to[@"localId"]) length]>0;
+ NSDictionary*keepRec=to,*dropRec=from;
+ NSString*keepTable=toTable,*dropTable=fromTable;
+ NSInteger keepIdx=toIdx,dropIdx=fromIdx;
+ if(fromLocal&&!toLocal){
+  keepRec=from; dropRec=to;
+  keepTable=fromTable; dropTable=toTable;
+  keepIdx=fromIdx; dropIdx=toIdx;
+ }
+ BOOL keepLocal=[S(keepRec[@"localId"]) length]>0;
+ BOOL dropLocal=[S(dropRec[@"localId"]) length]>0;
+ NSMutableDictionary*hit=[keepRec mutableCopy];
+ NSSet*identityFields=[NSSet setWithArray:@[@"localId",@"format",
+  @"epubVersion",@"formatVersion",@"renderVersion",@"originalFile",
+  @"sourceName",@"bookUrl",@"altSources"]];
+ for(NSString*f in dropRec){
+  if([identityFields containsObject:f])continue;
+  if([f isEqualToString:@"cover"]&&keepLocal)continue; // 本地封面优先
+  if(![S(hit[f]) length]&&[S(dropRec[f]) length])hit[f]=dropRec[f];
+ }
+ if([S(dropRec[@"intro"]) length]>[S(hit[@"intro"]) length])
+  hit[@"intro"]=dropRec[@"intro"];
+ { NSMutableArray*alts=[NSMutableArray array];
+   for(NSDictionary*e in MergeAltStored(StoredAltsForRecord(keepRec),
+                                         StoredAltsForRecord(dropRec)))
+    if(![S(e[@"localId"]) length]&&
+       [RecordMergeType(e,keepTable)
+         isEqualToString:RecordMergeType(keepRec,keepTable)])
+     [alts addObject:e];
+   if(alts.count)hit[@"altSources"]=alts;
+   else[hit removeObjectForKey:@"altSources"]; }
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ NSDictionary*best=NewerProgress(BestProgressForRecord(keepRec),
+                                 BestProgressForRecord(dropRec));
+ // alt入口进度也参与取最新(本地合并后在线入口进度不丢)
+ for(NSDictionary*e in hit[@"altSources"]?:@[])
+  best=NewerProgress(best,BestProgressForRecord(e));
+ NSDictionary*hitSrc=@{@"bookSourceName":hit[@"sourceName"]?:@""};
+ if(best){
+  [ud setObject:best forKey:ProgressKey(hit,hitSrc)];
+  if(keepLocal&&!dropLocal){
+   // 在线键保留同份进度,点换源切在线直接续读
+   NSDictionary*dropSrc=@{@"bookSourceName":dropRec[@"sourceName"]?:@""};
+   [ud setObject:best forKey:ProgressKey(dropRec,dropSrc)];
+   for(NSDictionary*e in hit[@"altSources"]?:@[]){
+    NSDictionary*es=@{@"bookSourceName":S(e[@"sourceName"])};
+    [ud setObject:best forKey:ProgressKey(e,es)];
+   }
+  }
+ }
+ if(!(keepLocal&&!dropLocal))
+  for(NSString*k in ProgressKeysForRecord(dropRec))
+   if(![k isEqualToString:ProgressKey(hit,hitSrc)])
+    [ud removeObjectForKey:k];
+ // 视频/听书分秒进度取最新跟到保留条
+ for(NSString*kind in @[@"video",@"audio"]){
+  NSString*idv=[S(hit[@"bookUrl"]) length]?S(hit[@"bookUrl"])
+   :[NSString stringWithFormat:@"%@|%@",S(hit[@"name"]),S(hit[@"author"])];
+  NSString*oidv=[S(dropRec[@"bookUrl"]) length]?S(dropRec[@"bookUrl"])
+   :[NSString stringWithFormat:@"%@|%@",S(dropRec[@"name"]),S(dropRec[@"author"])];
+  NSString*newKey=[NSString stringWithFormat:@"liuyue.%@.progress.%@|%@",
+   kind,S(hit[@"sourceName"]),idv];
+  NSString*oldKey=[NSString stringWithFormat:@"liuyue.%@.progress.%@|%@",
+   kind,S(dropRec[@"sourceName"]),oidv];
+  if([oldKey isEqualToString:newKey])continue;
+  NSDictionary*curP=[ud dictionaryForKey:newKey];
+  NSDictionary*oldP=[ud dictionaryForKey:oldKey];
+  if(oldP&&(!curP||[oldP[@"time"] doubleValue]>[curP[@"time"] doubleValue]))
+   [ud setObject:oldP forKey:newKey];
+ }
+ if([keepTable isEqualToString:dropTable]){
+  NSMutableArray*all=MergeLoadTable(keepTable);
+  // 重新定位,防下标在合并计算期间变动
+  NSInteger ki=-1,di=-1;
+  for(NSUInteger i=0;i<all.count;i++){
+   if([MergeRecordIdentity(all[i]) isEqualToString:
+        MergeRecordIdentity(keepRec)])ki=(NSInteger)i;
+   if([MergeRecordIdentity(all[i]) isEqualToString:
+        MergeRecordIdentity(dropRec)])di=(NSInteger)i;
+  }
+  if(ki<0||di<0||ki==di)return NO;
+  all[ki]=hit;
+  [all removeObjectAtIndex:di];
+  MergeSaveTable(keepTable,all);
+ }else{
+  NSMutableArray*keepAll=MergeLoadTable(keepTable);
+  NSMutableArray*dropAll=MergeLoadTable(dropTable);
+  NSInteger ki=-1,di=-1;
+  for(NSUInteger i=0;i<keepAll.count;i++)
+   if([MergeRecordIdentity(keepAll[i]) isEqualToString:
+        MergeRecordIdentity(keepRec)]){ ki=(NSInteger)i; break; }
+  for(NSUInteger i=0;i<dropAll.count;i++)
+   if([MergeRecordIdentity(dropAll[i]) isEqualToString:
+        MergeRecordIdentity(dropRec)]){ di=(NSInteger)i; break; }
+  if(ki<0||di<0)return NO;
+  keepAll[ki]=hit;
+  [dropAll removeObjectAtIndex:di];
+  MergeSaveTable(keepTable,keepAll);
+  MergeSaveTable(dropTable,dropAll);
+ }
+ if(dropLocal){ // 两本地合并:被并本地文件一并清掉,不留孤儿目录
+  LocalBookInvalidateCache(S(dropRec[@"localId"]));
+  [[NSFileManager defaultManager]
+   removeItemAtPath:LocalBookDir(S(dropRec[@"localId"])) error:nil];
+ }
+ CrashLogWrite([NSString stringWithFormat:
+  @"MERGE manual type=%@ keepLocal=%d from=%@ into=%@ alts=%lu",
+  RecordMergeType(keepRec,keepTable),keepLocal,
+  ProbeSafeText(S(dropRec[@"name"])),ProbeSafeText(S(hit[@"name"])),
+  (unsigned long)[hit[@"altSources"] count]]);
+ return YES;
 }
 // 1.7.50 启动迁移:旧版聚合源视频误存书架的记录移到视频页。
 // 只按统一判定强信号迁,进度键(源名+地址/书名)不变、分组保留;
@@ -30843,7 +31633,8 @@ static void MigrateMisfiledVideoRecords(void){
   m[@"isVideoEntry"]=@YES; m[@"entryTypeReason"]=reason;
   NSMutableDictionary*hit=nil;
   for(NSMutableDictionary*v in videos)
-   if(SameRecordStrict(v,m,src)||SameBook(v,m)){ hit=v; break; }
+   if(SameMergeType(v,@"videoRecords",m,@"bookRecords")&&
+      (SameRecordStrict(v,m,src)||SameBook(v,m))){ hit=v; break; }
   if(hit){
    for(NSString*f in m)
     if(![S(hit[f]) length]&&[S(m[f]) length])hit[f]=m[f];
@@ -31743,13 +32534,52 @@ static BOOL LocalBookNeedsReimport(NSDictionary*book){
 static void DeleteLocalBook(NSDictionary*book){
  NSString*bookId=LocalBookId(book);
  LocalBookInvalidateCache(bookId);
+ NSDictionary*stored=nil;
  NSMutableArray*keep=[NSMutableArray array];
- for(NSDictionary*r in LocalBookRecords())
-   if(![S(r[@"localId"]) isEqualToString:bookId])[keep addObject:r];
+ for(NSDictionary*r in LocalBookRecords()){
+   if([S(r[@"localId"]) isEqualToString:bookId])stored=r;
+   else[keep addObject:r];
+ }
  SaveLocalBookRecords(keep);
  if(bookId.length)
    [[NSFileManager defaultManager] removeItemAtPath:LocalBookDir(bookId)
      error:nil];
+ // 1.9.10 本地合并记录删本地后,已合并的在线入口恢复成
+ // 在线记录展示,不因删本地把在线书一并弄丢
+ NSArray*alts=[stored[@"altSources"] isKindOfClass:NSArray.class]
+  ?stored[@"altSources"]:@[];
+ if(alts.count){
+  NSDictionary*first=alts.firstObject;
+  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+  NSMutableArray*all=[[ud arrayForKey:@"bookRecords"] mutableCopy]
+   ?:[NSMutableArray array];
+  BOOL exists=NO;
+  for(NSDictionary*r in all)
+   if([S(r[@"sourceName"]) isEqualToString:S(first[@"sourceName"])]&&
+      [NormURL(r[@"bookUrl"]) isEqualToString:NormURL(first[@"bookUrl"])])
+    exists=YES;
+  if(!exists){
+   NSMutableDictionary*rec=[NSMutableDictionary dictionary];
+   for(NSString*k in @[@"name",@"author",@"cover",@"bookUrl",@"intro",
+                       @"kind",@"lastChapter",@"wordCount",@"chapterCount",
+                       @"sourceName",@"isAudioEntry",@"isComicEntry"])
+    if(first[k])rec[k]=first[k];
+   if(![S(rec[@"name"]) length])rec[@"name"]=S(stored[@"name"]);
+   if([S(stored[@"group"]) length])rec[@"group"]=S(stored[@"group"]);
+   rec[@"altSources"]=alts;
+   [all insertObject:rec atIndex:0];
+   [ud setObject:all forKey:@"bookRecords"];
+   NSDictionary*best=NewerProgress(BestProgressForRecord(stored),
+                                   BestProgressForRecord(first));
+   if(best){
+    NSDictionary*src=@{@"bookSourceName":S(first[@"sourceName"])};
+    [ud setObject:best forKey:ProgressKey(first,src)];
+   }
+   CrashLogWrite([NSString stringWithFormat:
+    @"MERGE local-deleted restore-online name=%@ alts=%lu",
+    ProbeSafeText(S(rec[@"name"])),(unsigned long)alts.count]);
+  }
+ }
 }
 // 本地书封面：记录中的相对路径按当前沙盒书目录拼接；旧绝对路径先提取
 // 相对部分。记录路径失效时再兜底检查书目录下的 cover.img。
@@ -33373,6 +34203,7 @@ static NSString *VideoProbeHostExt(NSURL*u){
 @property(nonatomic,copy)NSString*searchQuery;
 @property(nonatomic,assign)NSInteger current;
 @property(nonatomic,assign)NSInteger playing;
+@property(nonatomic,copy)NSString*iconName; // 1.8.74 线路列表复用,非听书图标
 @property(nonatomic,copy)void(^pick)(NSInteger);
 @end
 @implementation AudioChapterSheetDelegate
@@ -33435,7 +34266,7 @@ static NSString *VideoProbeHostExt(NSURL*u){
  c.accessoryType=(idx==self.current)?
   UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
  c.imageView.image=vol?nil:[UIImage systemImageNamed:
-  idx==self.playing?@"waveform":@"headphones"];
+  idx==self.playing?@"waveform":(self.iconName.length?self.iconName:@"headphones")];
  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
@@ -33461,7 +34292,7 @@ Class AudioChapterSheetDelegateClass(void){
 // 点集不再直跳系统播放器:先落本页(海报+播放钮/线路/选集/简介),
 // 选集只选中、点播放才取流跳 AVPlayerViewController;播放失败回
 // 本页可换集换线重试,不用退回详情。线路=换源 alternatives。
-@interface VideoPlayVC : UIViewController <UIGestureRecognizerDelegate>
+@interface VideoPlayVC : UIViewController <UIGestureRecognizerDelegate,AVPictureInPictureControllerDelegate>
 @property(nonatomic,strong)NSDictionary*book;
 @property(nonatomic,strong)NSDictionary*source;
 @property(nonatomic,strong)NSArray*alternatives;
@@ -33471,6 +34302,7 @@ Class AudioChapterSheetDelegateClass(void){
 @property(nonatomic,assign)NSInteger index;
 @property(nonatomic,assign)BOOL returnToDiscover;
 @property(nonatomic,assign)BOOL isAudio; // 1.7.65 听书复用播放页走音频播放
+@property(nonatomic,assign)BOOL autoplay; // 1.8.87 信息页点继续观看进来直接播放(一次性)
 + (instancetype)retainedAudioVC; // 1.7.70 返回续播保留的听书页
 + (void)stopRetainedAudioExcept:(VideoPlayVC*)keep reason:(NSString*)reason;
 - (BOOL)isSameAudioBook:(NSDictionary*)book source:(NSDictionary*)source;
@@ -33538,9 +34370,11 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
 
 @implementation VideoPlayVC{
  UIScrollView*_scroll; UIView*_content; UIView*_bottomBar;
+ UIView*_headView; // 1.8.91 播放器段固定头,不随下方内容滚动
+ NSString*_vHeadLogKey;
  UIImageView*_poster; UIButton*_playBtn; UILabel*_posterEpL;
  UIActivityIndicatorView*_spinner;
- UILabel*_nameL,*_metaL,*_srcL,*_lineTitle,*_epTitle,*_introTitle,*_introL,*_statusL;
+ UILabel*_nameL,*_metaL,*_epCountL,*_srcL,*_lineTitle,*_epTitle,*_introTitle,*_introL,*_statusL;
  UIScrollView*_lineScroll; NSMutableArray*_lineBtns;
  UIButton*_audioLineBtn; // 1.7.83 听书当前线路按钮,点开菜单选其他线路
  NSMutableArray*_epBtns; NSMutableArray*_volLabels;
@@ -33564,25 +34398,55 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  double _audioRate,_audioLastSave,_audioResumePendingSec;
  NSString*_audioShowSavedLogKey;
  BOOL _fetching; BOOL _switching; NSInteger _gen; CGFloat _builtW;
+ // 1.8.74 播放页点按卡顿:6090章分组目录缓存(按chapters指针+条数),
+ // 选集样式增量(只改新旧选中),取流期点按不吞(旧取流作废/待播)
+ NSArray*_lineGroupsCache; NSArray*_lineGroupsChapters;
+ NSInteger _epStyledIndex,_epStyledProg; BOOL _epStylesDirty;
+ BOOL _epShortTitle; // 1.8.97 显示不下自动去掉「第」字(290集)
+ NSString*_epGridLogKey; // 1.8.98 选集列数探针去重
+ NSInteger _epMeasureGen,_epMeasuredGen; CGFloat _epTextW,_epShortW; // 1.8.99 选集量宽缓存
+ NSInteger _fetchGen,_fetchingIndex; BOOL _pendingPlay;
  // 1.8.16 播放页自有播放器:海报位内嵌AVPlayerLayer,旋转自动全屏/
  // 手动全屏,按钮切系统播放器(共用同一AVPlayer不断流)
  UIView*_videoBox,*_videoControls;
  AVPlayerLayer*_videoLayer; AVPlayer*_videoPlayer;
- UIButton*_vPlayBtn,*_vFullBtn,*_vSysBtn,*_vCloseBtn,*_vCenterBtn;
+ UIButton*_vPlayBtn,*_vFullBtn,*_vSysBtn,*_vBackBtn,*_vCenterBtn;
+ UIButton*_vPageBackBtn; // 1.8.93 外屏非全屏播放器左上返回尖角
+ NSString*_vOuterBackLogKey; // 1.8.93 外屏返回显隐探针去重
+ NSString*_vControlsVisLogKey; // 1.9.13 控件显隐一致性探针去重
+ NSString*_vGlobalBackLogKey; // 1.9.0 全局返回区域探针去重
+ // 1.8.79 全屏顶行返回/投屏/更多,底行选集/下一集,右侧面板
+ UIButton*_vMoreBtn,*_vEpBtn,*_vNextBtn,*_vSideClose;
+ AVRoutePickerView*_vCastView;
+ UIView*_vSidePanel; UIScrollView*_vSideScroll; UILabel*_vSideTitle,*_vSeekL;
+ UILabel*_vClockL; // 1.8.80 全屏顶行居中时钟,随悬浮元素显隐
+ UILabel*_vEpLabel,*_vPageEpLabel; // 1.9.12 左上返回右侧第几集(全屏/外屏非全屏)
+ NSString*_vEpTextCache; NSArray*_vEpTextChapters;
+ NSInteger _vEpTextIndex,_vEpTextCount; // 集号文本缓存,防同步控件时反复扫目录
+ NSString*_vCamCornerLogKey; // 1.8.81 摄像头角探针去重
+ NSString*_vLandscapeLogKey; // 1.8.84 横屏分栏探针去重
+ UISwitch*_vSkipSwitch; UITextField*_vSkipHeadField,*_vSkipTailField;
+ NSInteger _vSideMode; // 0关 1选集 2设置
+ double _vRate; NSTimer*_vSleepTimer; double _vSleepEnd;
+ AVPictureInPictureController*_vPiP;
+ NSInteger _vSkipDoneGen,_vTailDoneGen; CGFloat _vSideBuiltW;
  UILabel*_vErrorL; UIButton*_vRetryBtn,*_vWebBtn; // 1.8.19 失败停页明说,不自动跳
  BOOL _videoFailed; NSURL*_videoFailURL,*_videoFailBase;
  NSString*_videoFailTitle;
- UISlider*_vSlider; UILabel*_vCurL,*_vDurL,*_vTitleL;
+ UISlider*_vSlider; UILabel*_vCurL,*_vDurL; // 1.8.75 悬浮标题行删:挡画面,片名/集数下方已有
  UIActivityIndicatorView*_videoSpinner;
  id _videoTimeObs; NSMutableArray*_videoKeepAlive;
  BOOL _videoActive,_videoFullscreen,_videoPlaying,_videoScrubbing;
  BOOL _videoSuppressAutoFS,_videoSysPresented,_videoWasPlaying;
  NSInteger _videoLoadedIndex,_videoGen; double _videoLastSave;
- double _videoResumePendingSec; NSTimer*_videoHideTimer;
+ double _videoResumePendingSec,_videoResumePendingFrac; NSTimer*_videoHideTimer;
 }
 - (instancetype)init{ self=[super init];
  if(self){ self.hidesBottomBarWhenPushed=YES;
-  _audioPendingPlayIndex=-1; _videoLoadedIndex=-1; } return self; }
+  _audioPendingPlayIndex=-1; _videoLoadedIndex=-1;
+  _epStyledIndex=-2; _epStyledProg=-2; _fetchingIndex=-1;
+  _vRate=[[NSUserDefaults standardUserDefaults]
+   doubleForKey:@"liuyue.video.rate"]; if(_vRate<=0)_vRate=1; } return self; }
 + (instancetype)retainedAudioVC{ return gRetainedAudioVC; }
 + (void)stopRetainedAudioExcept:(VideoPlayVC*)keep
  reason:(NSString*)reason{
@@ -33630,13 +34494,13 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
 }
 - (UIButton*)pill:(NSString*)icon filled:(BOOL)filled action:(SEL)sel{
  UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
- UIButtonConfiguration*cfg=filled
-  ?[UIButtonConfiguration filledButtonConfiguration]
-  :[UIButtonConfiguration tintedButtonConfiguration];
+ UIButtonConfiguration*cfg=
+  [UIButtonConfiguration filledButtonConfiguration];
  cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
  if(icon.length){ cfg.image=[UIImage systemImageNamed:icon];
   cfg.imagePadding=6; }
  b.configuration=cfg;
+ AppThemeStyleButton(b,22,NO); // 1.8.94 普通按钮主题前景+默认文字
  [b addTarget:self action:sel
   forControlEvents:UIControlEventTouchUpInside];
  return b;
@@ -33649,17 +34513,23 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  self.view.backgroundColor=AppThemeBgColor();
  self.navigationItem.largeTitleDisplayMode=
   UINavigationItemLargeTitleDisplayModeNever;
- self.title=self.isAudio?@"":S(self.book[@"name"]); // 1.7.68 听书页内已有书名,顶部不重复
+ self.title=@""; self.navigationItem.title=@""; // 1.8.77 播放页顶部导航标题与下方大标题重复,删文字留系统返回钮
  _lineBtns=[NSMutableArray array]; _epBtns=[NSMutableArray array];
  _volLabels=[NSMutableArray array];
  _scroll=[UIScrollView new]; [self.view addSubview:_scroll];
  _content=[UIView new]; [_scroll addSubview:_content];
+ // 1.8.94 播放页各层背景与主题背景统一,不露默认白/灰
+ _scroll.backgroundColor=AppThemeBgColor();
+ _content.backgroundColor=AppThemeBgColor();
+ _headView=[UIView new]; // 1.8.91 固定头在滚动区之上
+ _headView.backgroundColor=AppThemeBgColor();
+ [self.view addSubview:_headView];
  _poster=[UIImageView new];
  _poster.contentMode=UIViewContentModeScaleAspectFill;
  _poster.clipsToBounds=YES; _poster.layer.cornerRadius=12;
  _poster.backgroundColor=UIColor.blackColor;
  _poster.userInteractionEnabled=YES;
- [_content addSubview:_poster];
+ [(self.isAudio?_content:_headView) addSubview:_poster];
  UIView*shade=[UIView new];
  shade.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.22];
  shade.autoresizingMask=UIViewAutoresizingFlexibleWidth|
@@ -33691,11 +34561,14 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   color:UIColor.labelColor];
  _metaL=[self mkLabel:14 weight:UIFontWeightRegular
   color:UIColor.secondaryLabelColor];
+ _epCountL=[self mkLabel:14 weight:UIFontWeightRegular
+  color:UIColor.secondaryLabelColor];
  _srcL=[self mkLabel:14 weight:UIFontWeightRegular
   color:UIColor.secondaryLabelColor];
  _lineTitle=[self mkLabel:17 weight:UIFontWeightBold
   color:UIColor.labelColor]; _lineTitle.text=@"线路";
  _lineScroll=[UIScrollView new];
+ _lineScroll.backgroundColor=UIColor.clearColor;
  _lineScroll.showsHorizontalScrollIndicator=NO;
  [_content addSubview:_lineScroll];
  _epTitle=[self mkLabel:17 weight:UIFontWeightBold
@@ -33877,11 +34750,236 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
    isEqualToString:S(self.source[@"bookSourceUrl"])]&&
   [S(e[@"bookUrl"]) isEqualToString:S(self.book[@"bookUrl"])];
 }
+
+// 1.8.74 章节分组线路进线路区:目录卷名「线路 · X」成组,
+// 线路区显各组(自动优选/官方Z/S/B/D/直链),选集只显当前组。
+- (NSArray*)chapterLineGroups{
+ // 1.8.74 缓存:目录不变只算一次;1.8.74 分组判定收口到
+ // ChapterLineGroupsOf,与进度组内序号同一真相。
+ if(_lineGroupsCache&&_lineGroupsChapters==self.chapters)
+  return _lineGroupsCache;
+ NSArray*res=ChapterLineGroupsOf(self.chapters);
+ _lineGroupsCache=res; _lineGroupsChapters=self.chapters;
+ return res;
+}
+- (NSInteger)currentLineGroupIndex:(NSArray*)groups{
+ // 1.8.74 只比35个卷头位置,不再逐组扫173集找index
+ NSInteger best=0;
+ for(NSUInteger gi=0;gi<groups.count;gi++){
+  if([groups[gi][@"vol"] integerValue]<=self.index)best=(NSInteger)gi;
+  else break;
+ }
+ return best;
+}
+- (void)selectLineGroup:(NSInteger)gi{
+ if(_switching)return; // 1.8.74 取流中也可换线,旧取流作废
+ double t0=CACurrentMediaTime();
+ NSArray*groups=[self chapterLineGroups];
+ if(gi<0||gi>=(NSInteger)groups.count)return;
+ NSInteger curGi=[self currentLineGroupIndex:groups];
+ if(gi==curGi)return;
+ NSArray*curEps=groups[curGi][@"eps"],*dstEps=groups[gi][@"eps"];
+ NSInteger ord=0;
+ for(NSUInteger i=0;i<curEps.count;i++)
+  if([curEps[i] integerValue]==self.index){ord=(NSInteger)i;break;}
+ if(ord>=(NSInteger)dstEps.count){
+  // 1.8.74 线路集数少更新慢(如170集切到只有160集的线):
+  // 不错位落集、不覆盖进度,明确提示并留在当前线路。
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO page group-line-short %@ eps=%lu ord=%ld",
+   groups[gi][@"title"],(unsigned long)dstEps.count,(long)ord]);
+  UIAlertController*ac=[UIAlertController
+   alertControllerWithTitle:@"该线路暂无这一集"
+   message:[NSString stringWithFormat:
+    @"「%@」只有 %lu 集，暂无第 %ld 集。已留在当前线路，进度未动。",
+    groups[gi][@"title"],(unsigned long)dstEps.count,(long)(ord+1)]
+   preferredStyle:UIAlertControllerStyleAlert];
+  [ac addAction:[UIAlertAction actionWithTitle:@"好"
+   style:UIAlertActionStyleDefault handler:nil]];
+  [self presentViewController:ac animated:YES completion:nil];
+  return;
+ }
+ NSInteger dstIdx=[dstEps[ord] integerValue];
+ // 1.8.74 换线即续播:先存当前集进度(分秒+比例),各线路
+ // 共用同一集同一时间点;停旧流后再把进度落到新线同集,
+ // 直接重新打开播放,不用再点一次集数。无已存分秒从头播。
+ BOOL wasFetching=_fetching;
+ if(!self.isAudio&&_videoLoadedIndex>=0)[self videoSaveProgress];
+ NSDictionary*vp=[[NSUserDefaults standardUserDefaults]
+  dictionaryForKey:[self videoProgressKey]];
+ NSDictionary*prog=LoadProgress(self.book,self.source);
+ BOOL progSameEp=prog&&([prog[@"index"] integerValue]==self.index||
+  EpisodeOrdinalOf(self.chapters,[prog[@"index"] integerValue])==ord);
+ double frac=progSameEp?[prog[@"fraction"] doubleValue]:0;
+ BOOL vpSameEp=vp&&([vp[@"index"] integerValue]==self.index||
+  EpisodeOrdinalOf(self.chapters,[vp[@"index"] integerValue])==ord);
+ if(!self.isAudio&&_videoActive)[self videoStop:@"line-switch"];
+ self.index=dstIdx;
+ _fetchGen++; _pendingPlay=wasFetching; // 旧集取流回来自动播新线同集
+ NSDictionary*dstCh=self.chapters[dstIdx];
+ SaveProgressUnified(self.book,self.source,dstIdx,
+  dstCh[@"name"]?:@"",EffectiveChapterCount(self.chapters),
+  frac,-1,-1);
+ if(vpSameEp&&vp[@"sec"]){
+  NSMutableDictionary*nvp=[vp mutableCopy];
+  nvp[@"index"]=@(dstIdx);
+  nvp[@"time"]=@([[NSDate date] timeIntervalSince1970]);
+  [[NSUserDefaults standardUserDefaults] setObject:nvp
+   forKey:[self videoProgressKey]];
+ }
+ [self rebuildLines]; [self rebuildEpisodes]; [self refreshUI];
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO page group-line %@ ep=%ld ord=%ld sec=%.0f ms=%.0f",
+  groups[gi][@"title"],(long)self.index,(long)ord,
+  vpSameEp?[vp[@"sec"] doubleValue]:0,(CACurrentMediaTime()-t0)*1000]);
+ if(!wasFetching)[self playTapped];
+}
+// 1.8.74 线路区只留当前线路按钮,点开系统列表选官方+普通全部线路
+- (void)groupLineMenuTapped{
+ if(_switching)return; // 1.8.74 取流中点换源也要即时出列表
+ double t0=CACurrentMediaTime();
+ NSArray*groups=[self chapterLineGroups];
+ if(groups.count<2)return;
+ NSInteger curGi=[self currentLineGroupIndex:groups];
+ NSMutableArray*rows=[NSMutableArray array];
+ for(NSDictionary*g in groups)
+  [rows addObject:@{@"name":g[@"title"]?:@"",@"url":@"line"}];
+ UITableViewController*vc=[UITableViewController new];
+ vc.title=@"选择线路";
+ vc.tableView.rowHeight=52;
+ extern Class AudioChapterSheetDelegateClass(void);
+ id del=[[AudioChapterSheetDelegateClass() alloc] init];
+ [del setValue:rows forKey:@"chapters"];
+ [del setValue:@(curGi) forKey:@"current"];
+ [del setValue:@(-1) forKey:@"playing"];
+ [del setValue:@"play.rectangle" forKey:@"iconName"];
+ __weak typeof(self)ws=self;
+ void(^pick)(NSInteger)=^(NSInteger i){
+  VideoPlayVC*s=ws; if(!s)return;
+  [s dismissViewControllerAnimated:YES completion:^{
+   [s selectLineGroup:i];
+  }];
+ };
+ [del setValue:pick forKey:@"pick"];
+ objc_setAssociatedObject(vc,"yueduLineDel",del,
+  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ vc.tableView.dataSource=del; vc.tableView.delegate=del;
+ UISearchController*sc=[[UISearchController alloc]
+  initWithSearchResultsController:nil];
+ sc.searchResultsUpdater=del;
+ sc.obscuresBackgroundDuringPresentation=NO;
+ sc.searchBar.placeholder=@"搜线路";
+ vc.navigationItem.searchController=sc;
+ vc.navigationItem.hidesSearchBarWhenScrolling=NO;
+ vc.definesPresentationContext=YES;
+ vc.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
+  initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+  target:vc action:@selector(dismissSelf)];
+ UINavigationController*nav=[[LiuYueNavController alloc]
+  initWithRootViewController:vc];
+ nav.modalPresentationStyle=UIModalPresentationPageSheet;
+ if(nav.sheetPresentationController){
+  nav.sheetPresentationController.detents=@[
+   UISheetPresentationControllerDetent.mediumDetent,
+   UISheetPresentationControllerDetent.largeDetent];
+  nav.sheetPresentationController.prefersGrabberVisible=YES;
+ }
+ [self presentViewController:nav animated:YES completion:nil];
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO page group-line-menu count=%lu cur=%ld ms=%.0f fetching=%d",
+  (unsigned long)groups.count,(long)curGi,
+  (CACurrentMediaTime()-t0)*1000,_fetching]);
+}
+- (void)currentLineInfoTapped{
+ // 1.8.94 无分组目录只有当前线路一条,点按明说去哪切换,不装死
+ NSString*curLine=@"当前线路";
+ for(NSDictionary*ch in self.chapters){
+  NSString*n=S(ch[@"name"]);
+  if([n hasPrefix:@"当前线路："]){
+   NSString*rest=[n substringFromIndex:5];
+   NSRange r=[rest rangeOfString:@"（"];
+   curLine=r.location==NSNotFound?rest:[rest substringToIndex:r.location];
+   break;
+  }
+ }
+ UIAlertController*ac=[UIAlertController
+  alertControllerWithTitle:@"当前线路"
+  message:[NSString stringWithFormat:
+   @"%@\n该目录未提供线路分组，切换请到书源登录页。",curLine]
+  preferredStyle:UIAlertControllerStyleAlert];
+ [ac addAction:[UIAlertAction actionWithTitle:@"好"
+  style:UIAlertActionStyleDefault handler:nil]];
+ [self presentViewController:ac animated:YES completion:nil];
+}
 - (void)rebuildLines{
  for(UIButton*b in _lineBtns)[b removeFromSuperview];
  [_lineBtns removeAllObjects];
  NSArray*alts=self.alternatives.count?self.alternatives
   :@[@{@"source":self.source?:@{},@"bookUrl":S(self.book[@"bookUrl"])}];
+ if(!self.isAudio){
+  NSArray*groups=[self chapterLineGroups];
+  if(groups.count>=2){
+   NSInteger curGi=[self currentLineGroupIndex:groups];
+   UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
+   UIButtonConfiguration*cfg=
+    [UIButtonConfiguration filledButtonConfiguration];
+   cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+   cfg.title=groups[curGi][@"title"];
+   cfg.titleLineBreakMode=NSLineBreakByTruncatingTail;
+   cfg.image=[UIImage systemImageNamed:@"chevron.up.chevron.down"
+    withConfiguration:[UIImageSymbolConfiguration
+     configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold]];
+   cfg.imagePlacement=NSDirectionalRectEdgeTrailing;
+   cfg.imagePadding=6;
+   b.configuration=cfg;
+   AppThemeStyleButton(b,20,NO);
+   b.accessibilityLabel=@"选择线路";
+   [b addTarget:self action:@selector(groupLineMenuTapped)
+    forControlEvents:UIControlEventTouchUpInside];
+   [_lineScroll addSubview:b]; [_lineBtns addObject:b];
+   _lineTitle.hidden=NO; _lineScroll.hidden=NO;
+   [self.view setNeedsLayout];
+   return;
+  }
+ }
+ if(!self.isAudio){
+  // 1.8.94 无线路分组时目录卷名是「当前线路：X（…可切换）」:
+  // 线路按钮必须显当前线路 X,不能落到换源分支显书源名
+  // (截图「懂片 国内」就是改废的样子),选集下也不再重复卷名行。
+  NSString*curLine=nil;
+  for(NSDictionary*ch in self.chapters){
+   NSString*n=S(ch[@"name"]);
+   if([n hasPrefix:@"当前线路："]){
+    NSString*rest=[n substringFromIndex:5];
+    NSRange r=[rest rangeOfString:@"（"];
+    curLine=r.location==NSNotFound?rest
+     :[rest substringToIndex:r.location];
+    break;
+   }
+  }
+  if(curLine.length){
+   UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
+   UIButtonConfiguration*cfg=
+    [UIButtonConfiguration filledButtonConfiguration];
+   cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+   cfg.title=curLine;
+   cfg.titleLineBreakMode=NSLineBreakByTruncatingTail;
+   cfg.image=[UIImage systemImageNamed:@"chevron.up.chevron.down"
+    withConfiguration:[UIImageSymbolConfiguration
+     configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold]];
+   cfg.imagePlacement=NSDirectionalRectEdgeTrailing;
+   cfg.imagePadding=6;
+   b.configuration=cfg;
+   AppThemeStyleButton(b,20,NO);
+   b.accessibilityLabel=@"选择线路";
+   [b addTarget:self action:@selector(currentLineInfoTapped)
+    forControlEvents:UIControlEventTouchUpInside];
+   [_lineScroll addSubview:b]; [_lineBtns addObject:b];
+   _lineTitle.hidden=NO; _lineScroll.hidden=NO;
+   [self.view setNeedsLayout];
+   return;
+  }
+ }
  if(self.isAudio&&_audioLineBtn){
   NSString*curName=SourceDisplayName(self.source);
   if(!curName.length){
@@ -33899,6 +34997,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   cfg.imagePlacement=NSDirectionalRectEdgeTrailing;
   cfg.imagePadding=6;
   _audioLineBtn.configuration=cfg;
+  AppThemeStyleButton(_audioLineBtn,20,NO);
   __weak typeof(self)ws=self;
   NSMutableArray*items=[NSMutableArray array];
   for(NSUInteger i=0;i<alts.count;i++){
@@ -33913,35 +35012,51 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
                                 :UIMenuElementStateOff;
    [items addObject:a];
   }
+  _lineTitle.hidden=NO;
   _audioLineBtn.menu=[UIMenu menuWithTitle:@"线路" children:items];
   _audioLineBtn.enabled=!_fetching&&!_switching;
   [self.view setNeedsLayout];
   return;
  }
- for(NSUInteger i=0;i<alts.count;i++){
-  NSDictionary*e=alts[i];
-  BOOL cur=[self isCurrentAlt:e];
-  UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
-  UIButtonConfiguration*cfg=cur
-   ?[UIButtonConfiguration filledButtonConfiguration]
-   :[UIButtonConfiguration tintedButtonConfiguration];
-  cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
-  cfg.title=SourceDisplayName(e[@"source"]).length
-   ?SourceDisplayName(e[@"source"]):@"当前线路";
-  b.configuration=cfg; b.tag=(NSInteger)i;
-  [b addTarget:self action:@selector(lineTapped:)
-   forControlEvents:UIControlEventTouchUpInside];
-  [_lineScroll addSubview:b]; [_lineBtns addObject:b];
- }
+ // 1.9.3 线路只针对当前源:无线路分组、目录也没给当前线路名时
+ // 线路区整块不显,不再把换源 alternatives 胶囊(✓酷播 海外/
+ // 懂片 国内)摆进线路区——换源在信息页做,这里没必要。
+ _lineTitle.hidden=YES; _lineScroll.hidden=YES;
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO line-area hidden no-group alts=%lu src=%@",
+  (unsigned long)alts.count,S(self.source[@"bookSourceName"])]);
  [self.view setNeedsLayout];
 }
 - (void)rebuildEpisodes{
+ _epMeasureGen++; // 1.8.99 按钮重建才重新量宽,布局期复用
  for(UIButton*b in _epBtns)[b removeFromSuperview];
  for(UILabel*l in _volLabels)[l removeFromSuperview];
  [_epBtns removeAllObjects]; [_volLabels removeAllObjects];
+ // 1.8.74 分组时只遍历当前组173集建按钮,不再扫6090章逐个判归属
+ if(!self.isAudio){
+  NSArray*groups=[self chapterLineGroups];
+  if(groups.count>=2){
+   NSInteger curGi=[self currentLineGroupIndex:groups];
+   for(NSNumber*n in groups[curGi][@"eps"]){
+    UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
+    b.tag=[n integerValue];
+    b.titleLabel.numberOfLines=1;
+    b.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+    [b addTarget:self action:@selector(episodeTapped:)
+     forControlEvents:UIControlEventTouchUpInside];
+    [_content addSubview:b]; [_epBtns addObject:b];
+   }
+   _epStylesDirty=YES;
+   [self refreshEpisodeStyles];
+   [self.view setNeedsLayout];
+   return;
+  }
+ }
  for(NSUInteger i=0;i<self.chapters.count;i++){
   NSDictionary*ch=self.chapters[i];
   if([ch[@"isVolume"] boolValue]||![S(ch[@"url"]) length]){
+   // 1.8.94 当前线路已在线路按钮上,选集下不再重复一行
+   if(!self.isAudio&&[S(ch[@"name"]) hasPrefix:@"当前线路："])continue;
    UILabel*l=[UILabel new];
    l.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
    l.textColor=UIColor.secondaryLabelColor;
@@ -33959,22 +35074,27 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   [_content addSubview:b]; [_epBtns addObject:b];
  }
  for(UILabel*l in _volLabels)l.hidden=self.isAudio;
+ _epStylesDirty=YES;
  [self refreshEpisodeStyles];
  [self.view setNeedsLayout];
 }
-- (void)refreshEpisodeStyles{
- NSDictionary*prog=LoadProgress(self.book,self.source);
- NSInteger progIdx=prog?[prog[@"index"] integerValue]:-1;
- for(UIButton*b in _epBtns){
+- (void)styleEpButton:(UIButton*)b progIdx:(NSInteger)progIdx{
   BOOL sel=(b.tag==self.index);
-  UIButtonConfiguration*cfg=sel
-   ?[UIButtonConfiguration filledButtonConfiguration]
-   :[UIButtonConfiguration tintedButtonConfiguration];
+  UIButtonConfiguration*cfg=
+   [UIButtonConfiguration filledButtonConfiguration];
   cfg.cornerStyle=UIButtonConfigurationCornerStyleMedium;
   cfg.title=S(self.chapters[b.tag][@"name"]).length
    ?S(self.chapters[b.tag][@"name"])
    :[NSString stringWithFormat:@"第%ld集",(long)(b.tag+1)];
+  // 1.8.97 格宽放不下完整集名时自动去掉「第」字,不截断
+  if(_epShortTitle&&!self.isAudio&&cfg.title.length>2&&
+     [cfg.title hasPrefix:@"第"]&&
+     isdigit([cfg.title characterAtIndex:1]))
+   cfg.title=[cfg.title substringFromIndex:1];
   cfg.titleLineBreakMode=NSLineBreakByTruncatingTail;
+  // 1.8.96 极长集名宁可微缩字号也不出省略号
+  b.titleLabel.adjustsFontSizeToFitWidth=YES;
+  b.titleLabel.minimumScaleFactor=0.8;
   if(self.isAudio){
    cfg.titleAlignment=UIButtonConfigurationTitleAlignmentLeading;
    cfg.contentInsets=NSDirectionalEdgeInsetsMake(0,16,0,16);
@@ -33982,14 +35102,40 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
     (sel&&_audioLoadedIndex==b.tag&&_audioPlaying)?
      @"waveform":@"headphones"];
    cfg.imagePadding=10;
-  }else
-  if(b.tag==progIdx&&!sel)cfg.image=
-   [UIImage systemImageNamed:@"checkmark"];
+  }else{
+   // 1.8.95 选集框内左右间距缩减,同宽能多排按钮
+   cfg.contentInsets=NSDirectionalEdgeInsetsMake(0,6,0,6);
+   cfg.imagePadding=4;
+   // 1.8.99 去掉进度勾:选下一集后前一集(已存进度集)挂✓,
+   // 没这个功能需求;选中集蓝底已够。连带样式不再依赖进度。
+  }
   b.configuration=cfg;
+  AppThemeStyleButton(b,12,sel); // 1.8.94 选中集暂蓝,其余主题前景
+}
+- (void)refreshEpisodeStyles{
+ // 1.8.99 视频选集样式与已存进度无关(勾已删):progIdx恒-1,
+ // 选集存进度后refreshUI不再因progIdx变化全量重配290个按钮
+ // configuration——那正是选集触发比换线还慢的一截。
+ NSInteger progIdx=-1;
+ if(self.isAudio){
+  NSDictionary*prog=LoadProgress(self.book,self.source);
+  progIdx=prog?[prog[@"index"] integerValue]:-1;
  }
+ // 1.8.74 增量:按钮没重建且选中/进度没变零工作;只变选中
+ // 只重配新旧两个按钮,不再每次refreshUI重配173个configuration
+ if(!_epStylesDirty&&_epStyledIndex==self.index&&
+    _epStyledProg==progIdx&&!self.isAudio)return;
+ if(!_epStylesDirty&&!self.isAudio&&_epStyledProg==progIdx){
+  for(UIButton*b in _epBtns)
+   if(b.tag==_epStyledIndex||b.tag==self.index)
+    [self styleEpButton:b progIdx:progIdx];
+ }else{
+  for(UIButton*b in _epBtns)[self styleEpButton:b progIdx:progIdx];
+ }
+ _epStylesDirty=NO; _epStyledIndex=self.index; _epStyledProg=progIdx;
 }
 - (void)refreshUI{
- self.title=self.isAudio?@"":S(self.book[@"name"]);
+ self.title=@""; self.navigationItem.title=@""; // 1.8.77 同上,刷新不写回
  _nameL.text=DText([S(self.meta[@"name"]) length]
   ?self.meta[@"name"]:self.book[@"name"]);
  NSMutableArray*parts=[NSMutableArray array];
@@ -33998,15 +35144,32 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   stringByReplacingOccurrencesOfString:@"]" withString:@""]
   stringByReplacingOccurrencesOfString:@"\"" withString:@""];
  if(kind.length)[parts addObject:kind];
- NSString*author=DText(self.meta[@"author"]);
- if(author.length)[parts addObject:author];
- NSString*last=DText(self.meta[@"lastChapter"]);
- if(last.length&&!IsPlaceholderChapterName(last))
-  [parts addObject:last];
- if(self.chapters.count)
-  [parts addObject:[NSString stringWithFormat:@"共%lu集",
-   (unsigned long)self.chapters.count]];
+ // 1.8.88 视频播放页精简:片名下只留类型/年份/地区(kind),
+ // 演员(author)不显;lastChapter 是源给的最新集(如"290集"),
+ // 与下面按当前线路实际目录算的"共N集"意思不同但显示重复,
+ // 去重只留实际集数,单独一行(_epCountL)。听书页不变。
+ NSUInteger epCount=0;
+ if(self.chapters.count){
+  epCount=self.chapters.count;
+  if(!self.isAudio){
+   NSArray*groups=[self chapterLineGroups];
+   if(groups.count>=2)
+    epCount=[groups[[self currentLineGroupIndex:groups]][@"eps"] count];
+  }
+ }
+ if(self.isAudio){
+  NSString*author=DText(self.meta[@"author"]);
+  if(author.length)[parts addObject:author];
+  NSString*last=DText(self.meta[@"lastChapter"]);
+  if(last.length&&!IsPlaceholderChapterName(last))
+   [parts addObject:last];
+  if(epCount)[parts addObject:[NSString stringWithFormat:@"共%lu集",
+   (unsigned long)epCount]];
+ }
  _metaL.text=[parts componentsJoinedByString:@" · "];
+ _epCountL.text=(!self.isAudio&&epCount)
+  ?[NSString stringWithFormat:@"共%lu集",(unsigned long)epCount]:@"";
+ _epCountL.hidden=self.isAudio||!epCount;
  _srcL.text=self.isAudio?@"":[NSString stringWithFormat:@"🌐 %@",
   S(self.source[@"bookSourceName"])];
  _srcL.hidden=self.isAudio;
@@ -34055,6 +35218,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
 
 - (void)layoutAudioWithWidth:(CGFloat)W contentWidth:(CGFloat)cw
  left:(CGFloat)sl innerWidth:(CGFloat)iw{
+ _introTitle.hidden=NO; _introL.hidden=NO; // 1.8.86 只去视频页简介,听书保留
  CGFloat H=self.view.bounds.size.height;
  if(W>H){ // 1.7.72 横屏左右分栏:左简介以上,右简介
   CGFloat gap=32, col=(iw-gap)/2;
@@ -34072,7 +35236,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   sz=[_metaL sizeThatFits:CGSizeMake(col,CGFLOAT_MAX)];
   _metaL.frame=CGRectMake(lx,y,col,ceil(sz.height));
   y+=ceil(sz.height)+16;
-  _srcL.frame=CGRectZero; _audioStateL.frame=CGRectZero;
+  _srcL.frame=CGRectZero; _epCountL.frame=CGRectZero; _audioStateL.frame=CGRectZero;
   // 1.7.74 线路以下(含线路二字)页边距40:横屏左右两页各按40内缩
   // 左页为[sl,sl+cw/2),右页为[sl+cw/2,sl+cw),内容宽=cw/2-80
   CGFloat pageW=cw/2, secW=MAX(80,pageW-80);
@@ -34111,7 +35275,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  sz=[_metaL sizeThatFits:CGSizeMake(iw,CGFLOAT_MAX)];
  _metaL.frame=CGRectMake(sl+16,y,iw,ceil(sz.height));
  y+=ceil(sz.height)+16;
- _srcL.frame=CGRectZero; _audioStateL.frame=CGRectZero;
+ _srcL.frame=CGRectZero; _epCountL.frame=CGRectZero; _audioStateL.frame=CGRectZero;
  // 1.7.70 控制不在页内排版,走底部玻璃悬浮框(layoutAudioGlass)
  // 1.7.74 线路以下(含线路二字)页边距40:左右各40,内容宽cw-80
  CGFloat secX=sl+40, secW=MAX(80,cw-80);
@@ -34350,7 +35514,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  NSDictionary*ch=_audioLoadedIndex<(NSInteger)self.chapters.count?
   self.chapters[_audioLoadedIndex]:@{};
  SaveProgressUnified(self.book,self.source,_audioLoadedIndex,
-  ch[@"name"]?:@"",self.chapters.count,frac,-1,-1);
+  ch[@"name"]?:@"",EffectiveChapterCount(self.chapters),frac,-1,-1);
  // 分秒单独存:统一进度只有 fraction,重进按秒精确恢复
  [[NSUserDefaults standardUserDefaults] setObject:
   @{@"index":@(_audioLoadedIndex),@"sec":@(cur),@"dur":@(dur),
@@ -34404,7 +35568,8 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   if(_videoSysPresented){
    _videoSysPresented=NO;
    if(_videoActive&&_videoWasPlaying&&_videoPlayer&&
-      _videoPlayer.rate==0){ [_videoPlayer play]; _videoPlaying=YES; }
+      _videoPlayer.rate==0){ [_videoPlayer play];
+      _videoPlayer.rate=_vRate; _videoPlaying=YES; }
    [self videoSyncControls]; [self refreshUI];
    CrashLogWrite(@"VIDEO inline back-from-system");
   }
@@ -34422,13 +35587,58 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
     if(self.index==idx)[self playTapped]; });
  }
 }
+- (void)viewDidAppear:(BOOL)animated{
+ [super viewDidAppear:animated];
+ if(self.autoplay&&!self.isAudio){
+  self.autoplay=NO; // 一次性:返回再进不自动播
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO autoplay continue ep=%ld",(long)self.index]);
+  dispatch_async(dispatch_get_main_queue(),^{[self playTapped];});
+ }
+}
 - (void)viewWillDisappear:(BOOL)animated{
  [super viewWillDisappear:animated];
  if(!self.isAudio){
   // 1.8.16 离开播放页(pop)停内嵌播放并收回外屏横屏放行;
   // present系统播放器/Web兜底不算离开,不停。
-  if(self.isMovingFromParentViewController&&_videoActive)
-   [self videoStop:@"leave-page"];
+  if(self.isMovingFromParentViewController&&_videoActive){
+   // 1.9.15 非全屏滑动返回一次到位:交互转场刚开始就整套
+   // videoStop(藏播放框/刷新页面/收方向放行)会打断转场,
+   // 滑一次只暂停、人还留在页上,要再滑才返回。改为滑动
+   // 一开始只暂停+存进度,整套停播等转场确认完成;滑动
+   // 取消则恢复播放。全屏不走此路,保持原逻辑不动。
+   id<UIViewControllerTransitionCoordinator>co=
+    _videoFullscreen?nil:self.transitionCoordinator;
+   if(co){
+    BOOL wasPlaying=_videoPlayer&&_videoPlayer.rate>0;
+    if(_videoPlayer)[_videoPlayer pause];
+    _videoPlaying=NO;
+    [self videoSaveProgress];
+    CrashLogWrite([NSString stringWithFormat:
+     @"VIDEO swipe-back pause wasPlaying=%d ep=%ld",
+     wasPlaying,(long)_videoLoadedIndex]);
+    __weak typeof(self)ws=self;
+    [co animateAlongsideTransition:nil
+     completion:^(id<UIViewControllerTransitionCoordinatorContext>ctx){
+      VideoPlayVC*ss=ws; if(!ss)return;
+      if(ctx.isCancelled){
+       // 滑动取消:人还在页上,恢复滑动前的播放状态
+       if(wasPlaying&&ss->_videoActive&&ss->_videoPlayer){
+        [ss->_videoPlayer play];
+        ss->_videoPlayer.rate=ss->_vRate;
+        ss->_videoPlaying=YES;
+        [ss videoShowControls:YES autoHide:YES];
+       }
+       [ss videoSyncControls]; [ss refreshUI];
+       CrashLogWrite([NSString stringWithFormat:
+        @"VIDEO swipe-back cancelled resume=%d",wasPlaying]);
+      }else if(ss->_videoActive){
+       [ss videoStop:@"leave-page"];
+       CrashLogWrite(@"VIDEO swipe-back completed stop");
+      }
+     }];
+   }else [self videoStop:@"leave-page"];
+  }
   return;
  }
  if(!self.isMovingFromParentViewController)return;
@@ -34445,6 +35655,17 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  }else{
   [self audioStopAndSave];
   if(gRetainedAudioVC==self)gRetainedAudioVC=nil;
+ }
+}
+- (void)viewDidDisappear:(BOOL)animated{
+ [super viewDidDisappear:animated];
+ // 1.9.15 兜底:非全屏滑动返回转场完成回调若未到,页面
+ // 真正消失后仍整套停播;滑动取消不走这里(走viewWillAppear)。
+ // present系统播放器/Web兜底isMoving为NO,不误停。
+ if(!self.isAudio&&!_videoFullscreen&&
+    self.isMovingFromParentViewController&&_videoActive){
+  [self videoStop:@"leave-page-did"];
+  CrashLogWrite(@"VIDEO swipe-back did-disappear stop");
  }
 }
 - (void)dealloc{
@@ -34489,6 +35710,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  }];
 }
 - (void)viewDidLayoutSubviews{ [super viewDidLayoutSubviews];
+ [self videoUpdateOuterBackVisibility]; // 1.8.93 折叠形态变化同步系统/左上返回
  // 1.7.74 合屏过渡期 applicationState 非 Active,旧守卫直接
  // return 且回 Active 无人补排=页面保持内屏尺寸没变。展示页
  // 布局只按 bounds 算,去掉守卫,过渡中/后都按新尺寸排。
@@ -34514,65 +35736,260 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   CGRectMake(sl+16,54+(barH-54-18)/2,cw-32,18);
  _scroll.frame=CGRectMake(0,0,W,H-barH);
  CGFloat iw=cw-32, y=16;
- if(self.isAudio){ [self layoutAudioWithWidth:W contentWidth:cw
+ // 1.8.89 外屏竖屏播放器直接到顶(视觉顶=0);
+ // 横屏顶部视觉边距缩到与左边距16一样。听书不走此口径。
+ // 1.8.91 播放器段进固定头(视图坐标),下方内容单独滚动:
+ // 顶偏移直接写视觉值,不再靠滚动区adjustedInset抵消。
+ BOOL outerPortrait=(H>=W&&W<600&&safe.right>0);
+ if(!self.isAudio&&outerPortrait)y=0;
+ else if(!self.isAudio&&W>H)y=16;
+ else if(!self.isAudio)y=safe.top+16;
+ if(self.isAudio){
+  _headView.hidden=YES;
+  _scroll.contentInsetAdjustmentBehavior=
+   UIScrollViewContentInsetAdjustmentAutomatic;
+  if(_poster.superview!=_content){
+   [_poster removeFromSuperview]; [_content addSubview:_poster]; }
+  [self layoutAudioWithWidth:W contentWidth:cw
    left:sl innerWidth:iw]; [self layoutAudioGlass]; return; }
+ _headView.hidden=NO;
+ _headView.backgroundColor=AppThemeBgColor();
+ _scroll.contentInsetAdjustmentBehavior=
+  UIScrollViewContentInsetAdjustmentNever;
+ _scroll.contentInset=UIEdgeInsetsZero;
+ _scroll.scrollIndicatorInsets=UIEdgeInsetsZero;
  // 1.8.17 竖屏播放器两侧贴边:海报位即播放器位,竖屏全宽
  // (外屏466x262)无圆角,点播不跳位;横屏内嵌保持16边距圆角。
  BOOL portrait=H>=W;
- CGFloat posterW=portrait?cw:iw;
- CGFloat posterH=posterW*9.0/16.0;
+ // 1.8.84 横屏播放页改版:播放器缩到内容宽2/3,影片信息
+ // (片名/元信息/来源/线路)放右侧1/3栏,集数全宽在下面。
+ // 1.8.86 视频播放页各形态简介直接去掉,不占位。
+ CGFloat colGap=16;
+ CGFloat posterW=portrait?cw:floor((iw-colGap)*2.0/3.0);
+ // 1.8.90 未播放海报与播放器同一高度真相:posterH只算一次,
+ // 海报位即播放器位(videoLayoutBox取_poster.frame),打开/点播不跳高。
+ CGFloat posterH=round(posterW*9.0/16.0);
  _poster.frame=CGRectMake(portrait?sl:sl+16,y,posterW,posterH);
+ CGFloat y0posterBottom=y+posterH; // 1.8.91 竖屏固定头底
  _poster.layer.cornerRadius=portrait?0:12;
  [self videoLayoutBox]; // 1.8.16 内嵌播放器跟海报位/全屏铺满
  _playBtn.frame=CGRectMake((posterW-68)/2,(posterH-68)/2,68,68);
  _spinner.center=CGPointMake(posterW/2,posterH/2);
  _posterEpL.frame=CGRectMake(12,posterH-30,posterW-24,22);
- y+=posterH+16;
- CGSize sz=[_nameL sizeThatFits:CGSizeMake(iw,CGFLOAT_MAX)];
- _nameL.frame=CGRectMake(sl+16,y,iw,ceil(sz.height));
- y+=ceil(sz.height)+6;
- sz=[_metaL sizeThatFits:CGSizeMake(iw,CGFLOAT_MAX)];
- _metaL.frame=CGRectMake(sl+16,y,iw,ceil(sz.height));
- y+=ceil(sz.height)+4;
- _srcL.frame=CGRectMake(sl+16,y,iw,20); y+=20+18;
- _lineTitle.frame=CGRectMake(sl+16,y,iw,24); y+=30;
- _lineScroll.frame=CGRectMake(sl+16,y,iw,40);
- CGFloat lx=0;
- for(UIButton*b in _lineBtns){
-  CGFloat w=MAX(76,[b sizeThatFits:CGSizeMake(240,40)].width+8);
-  b.frame=CGRectMake(lx,0,w,40); lx+=w+10;
+ CGFloat infoX=portrait?sl+16:sl+16+posterW+colGap;
+ CGFloat infoW=portrait?iw:iw-posterW-colGap;
+ CGFloat iy=portrait?y+posterH+16:y;
+ CGSize sz;
+ if(portrait){
+  // 1.8.90 竖屏:片名整行换行;「线路」固定宽右对齐进类型行
+  // (动漫 2021…),线路按钮对应下移一行进共集行右对齐。
+  CGFloat lineTitleW=40;
+  _lineTitle.textAlignment=NSTextAlignmentRight;
+  sz=[_nameL sizeThatFits:CGSizeMake(infoW,CGFLOAT_MAX)];
+  _nameL.frame=CGRectMake(infoX,iy,infoW,ceil(sz.height));
+  iy+=ceil(sz.height)+6;
+  CGFloat lx=0;
+  for(UIButton*b in _lineBtns){
+   CGFloat w=MAX(76,[b sizeThatFits:CGSizeMake(240,44)].width+8);
+   b.frame=CGRectMake(lx,0,w,44); lx+=w+10;
+  }
+  CGFloat btnAreaW=_lineBtns.count?MIN(MAX(lx-10,76),infoW*0.55):0;
+  CGFloat leftW=infoW-btnAreaW-(btnAreaW?12:0);
+  // 类型行:左类型/年份/地区,右「线路」
+  CGFloat metaH=20;
+  BOOL hasLine=_lineBtns.count>0; // 1.9.3 无线路区时类型行占满宽
+  CGFloat metaW=hasLine?infoW-lineTitleW-12:infoW;
+  if(_metaL.text.length){
+   sz=[_metaL sizeThatFits:CGSizeMake(metaW,CGFLOAT_MAX)];
+   metaH=MAX(20,ceil(sz.height));
+   _metaL.frame=CGRectMake(infoX,iy,metaW,metaH);
+  }else _metaL.frame=CGRectZero;
+  _lineTitle.frame=hasLine?CGRectMake(infoX+infoW-lineTitleW,iy,lineTitleW,metaH):CGRectZero;
+  iy+=metaH+4;
+  // 1.8.95 线路按钮占两行(共集+源名同高44),左侧两行
+  // 紧挨排布不被按钮行高挤开;按钮右对齐跨两行。
+  CGFloat rowY=iy;
+  if(!_epCountL.hidden&&_epCountL.text.length){
+   _epCountL.frame=CGRectMake(infoX,rowY,leftW,20);
+  }else _epCountL.frame=CGRectZero;
+  _srcL.frame=CGRectMake(infoX,rowY+24,leftW,20);
+  _lineScroll.frame=CGRectMake(infoX+infoW-btnAreaW,rowY,btnAreaW,44);
+  _lineScroll.contentSize=CGSizeMake(MAX(lx-10,btnAreaW),44);
+  iy=rowY+44+18;
+ }else{
+  _lineTitle.textAlignment=NSTextAlignmentLeft;
+  sz=[_nameL sizeThatFits:CGSizeMake(infoW,CGFLOAT_MAX)];
+  _nameL.frame=CGRectMake(infoX,iy,infoW,ceil(sz.height));
+  iy+=ceil(sz.height)+6;
+  // 1.8.88 信息三行各自一行:类型/年份/地区、共N集、书源名
+  if(_metaL.text.length){
+   sz=[_metaL sizeThatFits:CGSizeMake(infoW,CGFLOAT_MAX)];
+   _metaL.frame=CGRectMake(infoX,iy,infoW,ceil(sz.height));
+   iy+=ceil(sz.height)+4;
+  }else _metaL.frame=CGRectZero;
+  if(!_epCountL.hidden&&_epCountL.text.length){
+   _epCountL.frame=CGRectMake(infoX,iy,infoW,20); iy+=20+4;
+  }else _epCountL.frame=CGRectZero;
+  _srcL.frame=CGRectMake(infoX,iy,infoW,20); iy+=20+18;
+  if(_lineBtns.count){ // 1.9.3 无线路区不占高,选集直接上移
+   _lineTitle.frame=CGRectMake(infoX,iy,infoW,24); iy+=30;
+   _lineScroll.frame=CGRectMake(infoX,iy,infoW,40);
+   CGFloat lx=0;
+   for(UIButton*b in _lineBtns){
+    CGFloat w=MAX(76,[b sizeThatFits:CGSizeMake(240,40)].width+8);
+    b.frame=CGRectMake(lx,0,w,40); lx+=w+10;
+   }
+   _lineScroll.contentSize=CGSizeMake(MAX(lx-10,infoW),40);
+   iy+=40+18;
+  }else{ _lineTitle.frame=CGRectZero; _lineScroll.frame=CGRectZero; }
  }
- _lineScroll.contentSize=CGSizeMake(MAX(lx-10,iw),40);
- y+=40+18;
+ _introTitle.hidden=YES; _introTitle.frame=CGRectZero;
+ _introL.hidden=YES; _introL.frame=CGRectZero;
+ if(!portrait){
+  y=MAX(y+posterH+18,iy); // 集数全宽在播放器/信息栏下面
+  NSString*lk=[NSString stringWithFormat:@"%.0fx%.0f %.0f %.0f",
+   W,H,posterW,infoW];
+  if(![lk isEqualToString:_vLandscapeLogKey]){
+   _vLandscapeLogKey=lk;
+   CrashLogWrite([NSString stringWithFormat:
+    @"VIDEO landscape-page %.0fx%.0f player=%.0fx%.0f infoX=%.0f "
+    @"infoW=%.0f epY=%.0f",W,H,posterW,posterH,infoX,infoW,y]);
+  }
+ }else{
+  y=iy; // 线路后直接选集
+ }
+ CGFloat epStartY=y; // 1.8.91 横屏固定头到选集标题为止
  _epTitle.frame=CGRectMake(sl+16,y,iw,24); y+=30;
- // 选集网格:列数按宽(外屏4/内屏6),卷名行整行
- NSInteger cols=cw>=600?6:4;
- CGFloat gap=10, cellW=(iw-gap*(cols-1))/cols, cellH=42;
- NSMutableDictionary*volByTag=[NSMutableDictionary dictionary];
- for(UILabel*l in _volLabels)volByTag[@(l.tag)]=l;
- NSMutableDictionary*btnByTag=[NSMutableDictionary dictionary];
- for(UIButton*b in _epBtns)btnByTag[@(b.tag)]=b;
+ // 1.8.96 定宽按实宽最大,不按字符数:同为三位,「第100集」
+ // 数字窄、「第290集」数字宽,按长度取最长量到窄的那集,
+ // 宽数字集就被挤成省略号。逐个量标题实宽取最大,加内距
+ // 与勾选图标位,再反推列数,格宽恒>=所需宽不截断。
+ CGFloat gap=8;
+ UIFont*epFont=[UIFont systemFontOfSize:17];
+ // 1.8.99 量宽缓存:旧版每次viewDidLayoutSubviews逐个量290个
+ // 集名x2(全名+去字),选集一趟多次refreshUI/layout反复量。
+ // 集名不变只量一次,rebuildEpisodes递增代次才重测。
+ if(_epMeasuredGen==_epMeasureGen&&_epTextW>0){
+  // 复用缓存,跳过逐个量宽
+ }else{
+ CGFloat textW=62,shortW=45;
+ for(UIButton*b in _epBtns){
+  // 按原始集名量宽(按钮标题可能已去「第」),全名/去字各一份
+  NSString*t=S(self.chapters[b.tag][@"name"]);
+  if(!t.length)t=[NSString stringWithFormat:@"第%ld集",(long)(b.tag+1)];
+  CGFloat w=[t sizeWithAttributes:
+   @{NSFontAttributeName:epFont}].width;
+  if(w>textW)textW=w;
+  NSString*st=t;
+  if(t.length>2&&[t hasPrefix:@"第"]&&
+     isdigit([t characterAtIndex:1]))
+   st=[t substringFromIndex:1];
+  CGFloat sw=[st sizeWithAttributes:
+   @{NSFontAttributeName:epFont}].width;
+  if(sw>shortW)shortW=sw;
+ }
+ _epTextW=textW; _epShortW=shortW; _epMeasuredGen=_epMeasureGen;
+ }
+ CGFloat textW=_epTextW,shortW=_epShortW;
+ CGFloat imgW=0; // 1.8.99 勾已删,无图标位
+ CGFloat needW=MAX(64,ceil(textW)+12+imgW);
+ NSInteger colsFull=MAX(3,(NSInteger)floor((iw+gap)/(needW+gap)));
+ CGFloat needShortW=MAX(56,ceil(shortW)+12+imgW);
+ NSInteger colsShort=MAX(3,(NSInteger)floor((iw+gap)/(needShortW+gap)));
+ // 1.8.97 去掉「第」能多排一列才去字;去字后格宽仍>=所需宽,
+ // 三位集完整显示不出省略号。放得下全名时保持「第290集」。
+ // 1.8.98 外屏定版一行5个:列数固定5,不再按所需宽反推少排;
+ // 全名放不下5列格宽时自动去「第」字,仍放不下靠字号微缩兜底。
+ BOOL shortTitle=colsShort>colsFull;
+ NSInteger cols=shortTitle?colsShort:colsFull;
+ if(outerPortrait){
+  cols=5;
+  CGFloat cellW5=(iw-gap*(cols-1))/cols;
+  shortTitle=needW>cellW5;
+ }
+ if(shortTitle!=_epShortTitle){
+  _epShortTitle=shortTitle; _epStylesDirty=YES;
+  [self refreshEpisodeStyles];
+ }
+ NSString*epGridKey=[NSString stringWithFormat:
+  @"%.0f %ld %d %d",iw,(long)cols,shortTitle,outerPortrait];
+ if(![epGridKey isEqualToString:_epGridLogKey]){
+  _epGridLogKey=epGridKey;
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO ep-grid iw=%.0f cols=%ld short=%d outer=%d need=%.0f/%.0f",
+   iw,(long)cols,shortTitle,outerPortrait,needW,needShortW]);
+ }
+ CGFloat cellW=(iw-gap*(cols-1))/cols, cellH=42;
+ // 1.8.74 只排已建按钮/卷名(173),不再每遍布局扫6090章建字典
  NSInteger col=0;
- for(NSUInteger i=0;i<self.chapters.count;i++){
-  UILabel*vol=volByTag[@(i)];
-  if(vol){
+ NSUInteger vi=0,bi=0;
+ while(vi<_volLabels.count||bi<_epBtns.count){
+  UILabel*vol=vi<_volLabels.count?_volLabels[vi]:nil;
+  UIButton*b=bi<_epBtns.count?_epBtns[bi]:nil;
+  if(vol&&(!b||vol.tag<b.tag)){
+   vi++;
+   if(vol.hidden)continue;
    if(col>0){ y+=cellH+gap; col=0; }
    vol.frame=CGRectMake(sl+16,y,iw,22); y+=28;
    continue;
   }
-  UIButton*b=btnByTag[@(i)]; if(!b)continue;
+  bi++;
+  if(!b||b.hidden)continue;
   b.frame=CGRectMake(sl+16+col*(cellW+gap),y,cellW,cellH);
   col++;
   if(col>=cols){ col=0; y+=cellH+gap; }
  }
  if(col>0)y+=cellH+gap;
  y+=8;
- _introTitle.frame=CGRectMake(sl+16,y,iw,24); y+=30;
- sz=[_introL sizeThatFits:CGSizeMake(iw,CGFLOAT_MAX)];
- _introL.frame=CGRectMake(sl+16,y,iw,ceil(sz.height));
- y+=ceil(sz.height)+24;
- _content.frame=CGRectMake(0,0,W,y);
- _scroll.contentSize=CGSizeMake(W,y);
+ y+=24;
+ // 1.8.91 下拉上滑只滚其他内容,播放器段不动:
+ // 竖屏固定头=播放器段,信息/线路/选集在下方滚动;
+ // 横屏固定头=播放器+右侧信息/线路,只滚动下面选集。
+ CGFloat headH=portrait?(y0posterBottom):epStartY;
+ headH=MIN(headH,H);
+ void(^reparent)(UIView*,UIView*)=^(UIView*v,UIView*parent){
+  if(v&&v.superview!=parent){ [v removeFromSuperview];
+   [parent addSubview:v]; } };
+ reparent(_poster,_headView);
+ NSArray*infoViews=@[_nameL,_metaL,_epCountL,_srcL,_lineTitle,
+  _lineScroll];
+ for(UIView*v in infoViews)
+  reparent(v,portrait?_content:_headView);
+ reparent(_epTitle,_content);
+ for(UIButton*b in _epBtns)reparent(b,_content);
+ for(UILabel*l in _volLabels)reparent(l,_content);
+ // 内容区坐标整体上移headH(滚动区从固定头下方开始)
+ NSMutableArray*scrollViews=[NSMutableArray arrayWithObject:_epTitle];
+ if(portrait)[scrollViews addObjectsFromArray:infoViews];
+ [scrollViews addObjectsFromArray:_epBtns];
+ [scrollViews addObjectsFromArray:_volLabels];
+ for(UIView*v in scrollViews){
+  CGRect f=v.frame; f.origin.y-=headH; v.frame=f; }
+ _headView.frame=CGRectMake(0,0,W,headH);
+ _scroll.frame=CGRectMake(0,headH,W,MAX(0,H-headH));
+ if(_videoBox&&!_videoFullscreen)
+  [_headView bringSubviewToFront:_videoBox];
+ if(_vPageBackBtn&&!_vPageBackBtn.hidden){
+  [_headView bringSubviewToFront:_vPageBackBtn]; // 1.8.92 压播放器之上
+  // 1.9.13 集数与返回同层:只提返回会把集数压在播放器下
+  if(_vPageEpLabel)[_headView bringSubviewToFront:_vPageEpLabel];
+ }
+ CGFloat contentH=MAX(0,y-headH);
+ _content.frame=CGRectMake(0,0,W,contentH);
+ _scroll.contentSize=CGSizeMake(W,contentH);
+ CGFloat maxOff=MAX(0,contentH-_scroll.bounds.size.height);
+ if(_scroll.contentOffset.y>maxOff)
+  _scroll.contentOffset=CGPointMake(0,maxOff);
+ NSString*hk=[NSString stringWithFormat:@"%.0fx%.0f %d %.0f %.0f",
+  W,H,portrait,headH,contentH];
+ if(![hk isEqualToString:_vHeadLogKey]){
+  _vHeadLogKey=hk;
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO fixed-head %.0fx%.0f portrait=%d headH=%.0f "
+   @"scrollY=%.0f scrollH=%.0f contentH=%.0f",
+   W,H,portrait,headH,_scroll.frame.origin.y,
+   _scroll.bounds.size.height,contentH]);
+ }
 }
 
 - (void)audioChaptersTapped{
@@ -34641,17 +36058,29 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
     atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
  }];
 }
-- (void)episodeTapped:(UIButton*)b{
- if(_fetching||_switching)return;
+- (void)episodeTapped:(UIButton*)b{ [self pickEpisodeIndex:b.tag]; }
+- (void)pickEpisodeIndex:(NSInteger)tag{
+ if(_switching)return; // 1.8.74 取流中点集即时选中,旧取流作废
+ double t0=CACurrentMediaTime();
  if(self.isAudio){ // 听书选集即播,同集点按暂停/继续
-  self.index=b.tag; [self refreshUI]; [self playTapped]; return;
+  self.index=tag; [self refreshUI]; [self playTapped]; return;
  }
- if(b.tag==self.index){ [self playTapped]; return; } // 再点已选集直接播
- self.index=b.tag;
- CrashLogWrite([NSString stringWithFormat:
-  @"VIDEO page select src=%@ ep=%ld",
-  S(self.source[@"bookSourceName"]),(long)b.tag]);
+ if(tag==self.index){ [self playTapped]; return; } // 再点已选集直接播
+ self.index=tag;
+ // 1.9.2 点选即停旧集:取流要等源站(探针约2.2秒两段请求),
+ // 不能让上一集继续播/留画面,先黑底+加载圈再取流
+ [self videoBeginSwitchToIndex:tag];
+ _fetchGen++;
+ // 1.8.74 换集点选即播:旧版只选中不取流,看着像换集失效;
+ // 取流中点选排队,旧流作废回来自动播新集
+ _pendingPlay=_fetching;
  [self refreshUI];
+ double msRefresh=(CACurrentMediaTime()-t0)*1000;
+ if(!_fetching)[self playTapped];
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO page select-play src=%@ ep=%ld ms=%.0f totalMs=%.0f fetching=%d",
+  S(self.source[@"bookSourceName"]),(long)tag,msRefresh,
+  (CACurrentMediaTime()-t0)*1000,_fetching]);
 }
 - (void)toggleShelf{
  if(InShelf(self.book,self.source)){
@@ -34662,7 +36091,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
        @"wordCount",@"cover",@"intro"])
    if([S(self.meta[k]) length])b[k]=self.meta[k];
   if(self.info.length)b[@"intro"]=self.info;
-  SaveRecord(b,self.source);
+  SaveRecordWithAlts(b,self.source,self.alternatives);
  }
  [self refreshUI];
 }
@@ -34712,8 +36141,18 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
     NSString*url=[eng evalRule:rt[@"chapterUrl"] source:src
      context:item result:S(item)
      vars:@{@"baseUrl":f?:@"",@"book":e?:@{}}];
-    if(name.length||url.length)
-     [out addObject:@{@"name":name?:@"",@"url":url?:@""}];
+    if(name.length||url.length){
+     NSMutableDictionary*chd=[NSMutableDictionary dictionaryWithDictionary:
+      @{@"name":name?:@"",@"url":url?:@""}];
+     for(NSString*ff in @[@"isVip",@"isVolume",@"updateTime"]){
+      if(S(rt[ff]).length){
+       NSString*v=[eng evalRule:rt[ff] source:src context:item
+        result:S(item) vars:@{@"baseUrl":f?:@""}];
+       if(v.length)chd[ff]=v;
+      }
+     }
+     [out addObject:chd];
+    }
    }
    return out;
   };
@@ -34764,14 +36203,13 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
     [s presentViewController:ac animated:YES completion:nil];
     return;
    }
-   if(wasIn)RemoveRecord(oldBook,oldSrc);
    s.book=e; s.source=src; s.chapters=chs;
    NSMutableDictionary*m=[NSMutableDictionary
     dictionaryWithDictionary:s.meta?:@{}];
    for(NSString*k in meta)if([S(meta[k]) length])m[k]=meta[k];
    s.meta=m;
    if([S(meta[@"intro"]) length])s.info=meta[@"intro"];
-   if(wasIn)SaveRecord(e,src);
+   if(wasIn)SaveRecordWithAlts(e,src,s.alternatives); // 1.9.1 只切当前入口
    NSDictionary*prog=LoadProgress(e,src);
    NSInteger idx=prog?[prog[@"index"] integerValue]:keepIdx;
    if(idx<0||idx>=(NSInteger)chs.count)
@@ -34787,7 +36225,8 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  });
 }
 - (void)playTapped{
- if(_fetching||_switching)return;
+ if(_switching)return;
+ if(_fetching){ _pendingPlay=YES; return; } // 1.8.74 旧取流作废后自动播新选集
  if(self.isAudio&&_audioPlayer&&_audioLoadedIndex==self.index&&
     _audioPlayer.currentItem){
   if(_audioPlaying){ [_audioPlayer pause]; _audioPlaying=NO;
@@ -34812,15 +36251,21 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  if(self.index<0||self.index>=(NSInteger)self.chapters.count)return;
  NSDictionary*ch=self.chapters[self.index];
  if(![S(ch[@"url"]) length])return;
+ // 1.9.2 非选集入口(自动下一集等)同样先停旧集再取流;
+ // 选集入口已停过时 loaded==index 直接跳过,不重复存进度
+ if(!self.isAudio)[self videoBeginSwitchToIndex:self.index];
  NSInteger idx=self.index;
  NSDictionary*source=self.source;
  // 1.7.74 同章重播保留已存分秒 fraction,旧版写 0 把进度抹掉
  NSDictionary*oldProg=LoadProgress(self.book,source);
+ NSInteger ordNow=EpisodeOrdinalOf(self.chapters,idx);
  double keepFrac=(oldProg&&
-  [oldProg[@"index"] integerValue]==idx)?
+  ([oldProg[@"index"] integerValue]==idx||
+   (ordNow>=0&&EpisodeOrdinalOf(self.chapters,
+     [oldProg[@"index"] integerValue])==ordNow)))?
   [oldProg[@"fraction"] doubleValue]:0;
  SaveProgressUnified(self.book,source,idx,ch[@"name"]?:@"",
-  self.chapters.count,keepFrac,-1,-1);
+  EffectiveChapterCount(self.chapters),keepFrac,-1,-1);
  // 1.7.76 提前缓存命中:文件优先,其次已取直链,免等取流
  if(self.isAudio&&_audioPrecache&&
     [_audioPrecache[@"index"] integerValue]==idx&&
@@ -34845,7 +36290,8 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
      return;
    }
  }
- _fetching=YES; [self refreshUI];
+ _fetching=YES; _fetchingIndex=idx; NSInteger fetchGen=++_fetchGen;
+ [self refreshUI];
  CrashLogWrite([NSString stringWithFormat:
   @"VIDEO page play src=%@ book=%@ ep=%ld",
   S(source[@"bookSourceName"]),
@@ -34880,9 +36326,20 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   }
   dispatch_async(dispatch_get_main_queue(),^{
    VideoPlayVC*s=ws; if(!s)return;
-   s->_fetching=NO; [s refreshUI];
+   s->_fetching=NO; s->_fetchingIndex=-1;
+   if(fetchGen!=s->_fetchGen){ // 1.8.74 已换集/换线,旧流不上屏
+    BOOL pend=s->_pendingPlay; s->_pendingPlay=NO;
+    [s refreshUI];
+    CrashLogWrite([NSString stringWithFormat:
+     @"VIDEO page fetch-stale ep=%ld pending=%d",(long)idx,pend]);
+    if(pend)[s playTapped];
+    return;
+   }
+   [s refreshUI];
    if(srcPlayerPresented){
     // 源已弹自带解密播放页,body 是加密直链,不能再叠 AVPlayer
+    [s->_videoSpinner stopAnimating]; // 1.9.2 换集加载圈别残留
+    [s videoSyncControls];
     CrashLogWrite([NSString stringWithFormat:
      @"VIDEO src-player presented src=%@ ep=%ld bodyLen=%lu",
      S(source[@"bookSourceName"]),(long)idx,
@@ -35287,13 +36744,46 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  [_videoControls addSubview:b];
  return b;
 }
+- (UIImage*)videoCornerIcon{
+ // 1.8.79 图1四拐角全屏图标:自绘圆头拐角,非斜箭头
+ UIGraphicsBeginImageContextWithOptions(CGSizeMake(24,24),NO,0);
+ CGContextRef c=UIGraphicsGetCurrentContext();
+ CGContextSetStrokeColorWithColor(c,UIColor.whiteColor.CGColor);
+ CGContextSetLineWidth(c,2.6); CGContextSetLineCap(c,kCGLineCapRound);
+ CGContextSetLineJoin(c,kCGLineJoinRound);
+ CGFloat a=3,b=21,l=7;
+ CGContextMoveToPoint(c,a+l,a); CGContextAddLineToPoint(c,a,a);
+ CGContextAddLineToPoint(c,a,a+l);
+ CGContextMoveToPoint(c,b-l,a); CGContextAddLineToPoint(c,b,a);
+ CGContextAddLineToPoint(c,b,a+l);
+ CGContextMoveToPoint(c,a+l,b); CGContextAddLineToPoint(c,a,b);
+ CGContextAddLineToPoint(c,a,b-l);
+ CGContextMoveToPoint(c,b-l,b); CGContextAddLineToPoint(c,b,b);
+ CGContextAddLineToPoint(c,b,b-l);
+ CGContextStrokePath(c);
+ UIImage*img=UIGraphicsGetImageFromCurrentImageContext();
+ UIGraphicsEndImageContext();
+ return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+- (UILabel*)videoMakeEpLabel{
+ UILabel*l=[UILabel new];
+ l.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+ l.textColor=UIColor.whiteColor;
+ l.lineBreakMode=NSLineBreakByTruncatingTail;
+ l.userInteractionEnabled=NO; l.isAccessibilityElement=NO;
+ l.layer.shadowColor=UIColor.blackColor.CGColor;
+ l.layer.shadowOpacity=0.35; l.layer.shadowRadius=3;
+ l.layer.shadowOffset=CGSizeZero;
+ l.hidden=YES;
+ return l;
+}
 - (void)videoBuildBox{
  _videoBox=[UIView new];
  _videoBox.backgroundColor=UIColor.blackColor;
  _videoBox.clipsToBounds=YES;
  _videoBox.layer.cornerRadius=12;
  _videoBox.hidden=YES;
- [_content addSubview:_videoBox];
+ [_headView addSubview:_videoBox];
  _videoLayer=[AVPlayerLayer new];
  _videoLayer.videoGravity=AVLayerVideoGravityResizeAspect;
  _videoLayer.backgroundColor=UIColor.blackColor.CGColor;
@@ -35303,25 +36793,78 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  _videoSpinner.color=UIColor.whiteColor;
  _videoSpinner.hidesWhenStopped=YES;
  [_videoBox addSubview:_videoSpinner];
- _vTitleL=[UILabel new];
- _vTitleL.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
- _vTitleL.textColor=UIColor.whiteColor;
- _vTitleL.numberOfLines=1;
- _vTitleL.lineBreakMode=NSLineBreakByTruncatingTail;
- _vTitleL.shadowColor=[UIColor.blackColor colorWithAlphaComponent:0.6];
- _vTitleL.shadowOffset=CGSizeMake(0,1);
- [_videoBox addSubview:_vTitleL];
- _vCloseBtn=[UIButton buttonWithType:UIButtonTypeSystem];
- _vCloseBtn.tintColor=UIColor.whiteColor;
- [_vCloseBtn setImage:[UIImage systemImageNamed:@"xmark"
+ // 1.8.79 顶行只全屏显:左返回(基本拐角图标无边框底色),
+ // 右投屏(系统AVRoutePicker)+更多,同排避安全区(layout里排)
+ _vBackBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+ _vBackBtn.tintColor=UIColor.whiteColor;
+ _vBackBtn.backgroundColor=UIColor.clearColor;
+ [_vBackBtn setImage:[UIImage systemImageNamed:@"chevron.left"
    withConfiguration:[UIImageSymbolConfiguration
-    configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]
+    configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]]
   forState:UIControlStateNormal];
- _vCloseBtn.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.35];
- _vCloseBtn.layer.cornerRadius=22;
- [_vCloseBtn addTarget:self action:@selector(videoCloseTapped)
+ _vBackBtn.accessibilityLabel=@"退出全屏";
+ [_vBackBtn addTarget:self action:@selector(videoToggleFullscreen)
   forControlEvents:UIControlEventTouchUpInside];
- [_videoBox addSubview:_vCloseBtn];
+ _vBackBtn.hidden=YES;
+ [_videoBox addSubview:_vBackBtn];
+ _vEpLabel=[self videoMakeEpLabel]; // 1.9.12 全屏返回右侧第几集
+ [_videoBox addSubview:_vEpLabel];
+ // 1.8.93 外屏播放页取消右侧信号栏下系统返回;非全屏只留
+ // 播放器左上角同全屏的返回尖角(基本图标无边框底色),
+ // 挂固定头上,随播放器元素一起显隐,不常驻。
+ _vPageBackBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+ _vPageBackBtn.tintColor=UIColor.whiteColor;
+ _vPageBackBtn.backgroundColor=UIColor.clearColor;
+ [_vPageBackBtn setImage:[UIImage systemImageNamed:@"chevron.left"
+   withConfiguration:[UIImageSymbolConfiguration
+    configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]]
+  forState:UIControlStateNormal];
+ _vPageBackBtn.accessibilityLabel=@"返回";
+ _vPageBackBtn.layer.shadowColor=UIColor.blackColor.CGColor;
+ _vPageBackBtn.layer.shadowOpacity=0.35;
+ _vPageBackBtn.layer.shadowRadius=3;
+ _vPageBackBtn.layer.shadowOffset=CGSizeZero;
+ [_vPageBackBtn addTarget:self action:@selector(videoPageBackTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+ _vPageBackBtn.hidden=YES;
+ [_headView addSubview:_vPageBackBtn];
+ _vPageEpLabel=[self videoMakeEpLabel]; // 1.9.12 外屏非全屏返回右侧第几集
+ [_headView addSubview:_vPageEpLabel];
+ _vCastView=[AVRoutePickerView new];
+ _vCastView.tintColor=UIColor.whiteColor;
+ _vCastView.activeTintColor=UIColor.whiteColor;
+ _vCastView.prioritizesVideoDevices=YES;
+ _vCastView.backgroundColor=UIColor.clearColor;
+ _vCastView.accessibilityLabel=@"投屏";
+ _vCastView.hidden=YES;
+ [_videoBox addSubview:_vCastView];
+ _vMoreBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+ _vMoreBtn.tintColor=UIColor.whiteColor;
+ _vMoreBtn.backgroundColor=UIColor.clearColor;
+ [_vMoreBtn setImage:[UIImage systemImageNamed:@"ellipsis"
+   withConfiguration:[UIImageSymbolConfiguration
+    configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]]
+  forState:UIControlStateNormal];
+ _vMoreBtn.accessibilityLabel=@"播放设置";
+ [_vMoreBtn addTarget:self action:@selector(videoMoreTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+ _vMoreBtn.hidden=YES;
+ [_videoBox addSubview:_vMoreBtn];
+ _vClockL=[UILabel new];
+ _vClockL.font=[UIFont monospacedDigitSystemFontOfSize:15
+  weight:UIFontWeightSemibold];
+ _vClockL.textColor=UIColor.whiteColor;
+ _vClockL.textAlignment=NSTextAlignmentCenter;
+ _vClockL.hidden=YES;
+ [_videoBox addSubview:_vClockL];
+ _vSeekL=[UILabel new];
+ _vSeekL.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+ _vSeekL.textColor=UIColor.whiteColor;
+ _vSeekL.textAlignment=NSTextAlignmentCenter;
+ _vSeekL.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.45];
+ _vSeekL.layer.cornerRadius=18; _vSeekL.clipsToBounds=YES;
+ _vSeekL.hidden=YES;
+ [_videoBox addSubview:_vSeekL];
  _vCenterBtn=[UIButton buttonWithType:UIButtonTypeSystem];
  _vCenterBtn.backgroundColor=[UIColor.whiteColor colorWithAlphaComponent:0.92];
  _vCenterBtn.layer.cornerRadius=34;
@@ -35368,6 +36911,15 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  _vSlider.minimumValue=0; _vSlider.maximumValue=1; _vSlider.value=0;
  _vSlider.enabled=NO;
  _vSlider.minimumTrackTintColor=UIColor.whiteColor;
+ { // 1.8.79 滑块小圆点:直径12≈轨道高4的3倍,不用系统胶囊
+  UIGraphicsBeginImageContextWithOptions(CGSizeMake(12,12),NO,0);
+  [UIColor.whiteColor setFill];
+  [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0,0,12,12)] fill];
+  UIImage*dot=UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  [_vSlider setThumbImage:dot forState:UIControlStateNormal];
+  [_vSlider setThumbImage:dot forState:UIControlStateHighlighted];
+ }
  _vSlider.maximumTrackTintColor=
   [UIColor.whiteColor colorWithAlphaComponent:0.35];
  [_vSlider addTarget:self action:@selector(videoScrubChanged:)
@@ -35385,13 +36937,92 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  _vSysBtn=[self videoCtlBtn:@"play.rectangle"
   action:@selector(videoSystemTapped)];
  _vSysBtn.accessibilityLabel=@"系统播放器";
+ _vNextBtn=[self videoCtlBtn:@"forward.end.fill"
+  action:@selector(videoNextTapped)];
+ _vNextBtn.accessibilityLabel=@"下一集"; _vNextBtn.hidden=YES;
+ _vEpBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+ _vEpBtn.tintColor=UIColor.whiteColor;
+ [_vEpBtn setTitle:@"选集" forState:UIControlStateNormal];
+ _vEpBtn.titleLabel.font=[UIFont systemFontOfSize:15
+  weight:UIFontWeightSemibold];
+ _vEpBtn.accessibilityLabel=@"选集"; _vEpBtn.hidden=YES;
+ [_vEpBtn addTarget:self action:@selector(videoEpisodesTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+ [_videoControls addSubview:_vEpBtn];
  _vFullBtn=[self videoCtlBtn:@"arrow.up.left.and.arrow.down.right"
   action:@selector(videoToggleFullscreen)];
  _vFullBtn.accessibilityLabel=@"全屏";
+ [_vFullBtn setImage:[self videoCornerIcon] forState:UIControlStateNormal];
+ // 1.8.79 右侧面板(选集/设置):播放器内展开不退出全屏
+ _vSidePanel=[UIView new];
+ _vSidePanel.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.88];
+ _vSidePanel.hidden=YES;
+ [_videoBox addSubview:_vSidePanel];
+ _vSideTitle=[UILabel new];
+ _vSideTitle.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+ _vSideTitle.textColor=UIColor.whiteColor;
+ [_vSidePanel addSubview:_vSideTitle];
+ _vSideClose=[UIButton buttonWithType:UIButtonTypeSystem];
+ _vSideClose.tintColor=UIColor.whiteColor;
+ [_vSideClose setImage:[UIImage systemImageNamed:@"xmark"
+   withConfiguration:[UIImageSymbolConfiguration
+    configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]]
+  forState:UIControlStateNormal];
+ _vSideClose.accessibilityLabel=@"关闭面板";
+ [_vSideClose addTarget:self action:@selector(videoSideCloseTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+ [_vSidePanel addSubview:_vSideClose];
+ _vSideScroll=[UIScrollView new];
+ _vSideScroll.alwaysBounceVertical=YES;
+ [_vSidePanel addSubview:_vSideScroll];
  UITapGestureRecognizer*tap=[[UITapGestureRecognizer alloc]
-  initWithTarget:self action:@selector(videoBoxTapped)];
+  initWithTarget:self action:@selector(videoBoxTapped:)];
  tap.delegate=self; // 控制按钮/滑杆的触摸不走点按显隐
+ UITapGestureRecognizer*dtap=[[UITapGestureRecognizer alloc]
+  initWithTarget:self action:@selector(videoBoxDoubleTapped:)];
+ dtap.numberOfTapsRequired=2; dtap.delegate=self;
+ [tap requireGestureRecognizerToFail:dtap]; // 1.8.80 单击只显隐,双击才热区
  [_videoBox addGestureRecognizer:tap];
+ [_videoBox addGestureRecognizer:dtap];
+}
+- (BOOL)yueduGlobalBackAllowedAtPoint:(CGPoint)pt inView:(UIView*)v{
+ // pt为导航视图坐标,先换算到本页视图;播放器区域=videoBox
+ // 实际frame(非全屏与海报位同框,横屏右侧信息区不在框内)。
+ CGPoint p=[self.view convertPoint:pt fromView:v];
+ CGRect box=_videoBox?_videoBox.frame:_poster.frame;
+ BOOL inPlayer=!self.isAudio&&CGRectContainsPoint(box,p);
+ BOOL allowed=p.x<=24||(!self.isAudio&&!_videoFullscreen&&!inPlayer);
+ NSString*key=[NSString stringWithFormat:@"%d %d %d %d",
+  self.isAudio,_videoFullscreen,inPlayer,allowed];
+ if(![key isEqualToString:_vGlobalBackLogKey]){
+  _vGlobalBackLogKey=key;
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO global-back audio=%d fullscreen=%d inPlayer=%d "
+   @"allowed=%d pt=%.0f,%.0f box=%.0f,%.0f,%.0fx%.0f",
+   self.isAudio,_videoFullscreen,inPlayer,allowed,p.x,p.y,
+   box.origin.x,box.origin.y,box.size.width,box.size.height]);
+ }
+ return allowed;
+}
+- (void)videoUpdateOuterBackVisibility{
+ // 1.8.93 单一真相:外屏视频页隐藏右侧系统返回,只留左上尖角;
+ // 左上尖角与播放器控制元素同显隐。内屏/普通屏/听书恢复系统返回。
+ BOOL outer=!self.isAudio&&YueDuWindowIsOuter(self.view.window);
+ self.navigationItem.hidesBackButton=outer;
+ if(_vPageBackBtn)
+  _vPageBackBtn.hidden=_videoFullscreen||!outer||_videoControls.hidden;
+ _vPageEpLabel.hidden=_vPageBackBtn?_vPageBackBtn.hidden:YES;
+ NSString*key=[NSString stringWithFormat:@"%d %d %d %d",outer,
+  _videoFullscreen,_videoControls.hidden,
+  _vPageBackBtn?_vPageBackBtn.hidden:YES];
+ if(![key isEqualToString:_vOuterBackLogKey]){
+  _vOuterBackLogKey=key;
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO outer-back outer=%d fullscreen=%d controlsHidden=%d "
+   @"systemBackHidden=%d pageBackHidden=%d",outer,_videoFullscreen,
+   _videoControls.hidden,self.navigationItem.hidesBackButton,
+   _vPageBackBtn?_vPageBackBtn.hidden:YES]);
+ }
 }
 - (void)videoLayoutBox{
  if(!_videoBox)return;
@@ -35403,8 +37034,8 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   _videoBox.layer.cornerRadius=0;
   [self.view bringSubviewToFront:_videoBox];
  }else{
-  if(_videoBox.superview!=_content){
-   [_videoBox removeFromSuperview]; [_content addSubview:_videoBox];
+  if(_videoBox.superview!=_headView){
+   [_videoBox removeFromSuperview]; [_headView addSubview:_videoBox];
   }
   _videoBox.frame=_poster.frame;
   // 1.8.17 圆角跟海报位同源:竖屏贴边0,横屏内嵌12
@@ -35422,27 +37053,165 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  _vWebBtn.frame=CGRectMake(w/2+8,h/2+4,96,44);
  UIEdgeInsets safe=_videoFullscreen?self.view.safeAreaInsets
                                   :UIEdgeInsetsZero;
- CGFloat top=_videoFullscreen?MAX(safe.top,10):8;
- CGFloat right=_videoFullscreen?MAX(safe.right,10):8;
- CGFloat left=_videoFullscreen?MAX(safe.left,12):12;
- _vCloseBtn.frame=CGRectMake(w-right-44,top,44,44);
- _vTitleL.frame=CGRectMake(left,top+8,MAX(60,w-left-right-56),26);
+ // 1.8.81 摄像头只占一个角,避让按角不按整侧:外屏横屏
+ // safe.left大=摄像头左上(只顶行返回避,底行左贴边),
+ // safe.right大=转180摄像头右下(只底行右端避,顶行右贴边);
+ // 外屏竖屏摄像头右上(只顶行右避)。内屏右侧不避(右栏84
+ // 不扣),普通屏刘海在侧边中部,同侧上下两角都避。
+ BOOL outer=YueDuWindowIsOuter(self.view.window);
+ CGFloat top=_videoFullscreen?10:8;
+ CGFloat topLeft=12,botLeft=12,topRight=8,botRight=8;
+ NSString*camCorner=@"none";
+ if(_videoFullscreen){
+  if(outer&&w>h&&safe.left>=60){ // 摄像头左上
+   topLeft=MAX(safe.left,12); topRight=10; botRight=10;
+   camCorner=@"TL";
+  }else if(outer&&w>h&&safe.right>=60){ // 转180摄像头右下
+   botRight=MAX(safe.right,10); topRight=10;
+   camCorner=@"BR";
+  }else if(outer){ // 外屏竖屏摄像头右上
+   topRight=MAX(safe.right,10); botRight=10;
+   camCorner=@"TR";
+  }else{ // 内屏/普通屏:原口径,同侧两角一致
+   topLeft=botLeft=MAX(safe.left,12);
+   topRight=botRight=(MIN(w,h)>=600)?10:MAX(safe.right,10);
+   camCorner=@"side";
+  }
+  NSString*logKey=[NSString stringWithFormat:
+   @"%@ %.0fx%.0f L%.0f R%.0f",camCorner,w,h,safe.left,safe.right];
+  if(![logKey isEqualToString:_vCamCornerLogKey]){
+   _vCamCornerLogKey=logKey;
+   CrashLogWrite([NSString stringWithFormat:
+    @"VIDEO cam-corner %@ outer=%d safe L%.0f R%.0f T%.0f B%.0f "
+    @"insets TL%.0f TR%.0f BL%.0f BR%.0f",
+    camCorner,outer,safe.left,safe.right,safe.top,safe.bottom,
+    topLeft,topRight,botLeft,botRight]);
+  }
+ }
+ // 顶行(只全屏):左返回,居中时钟,右投屏+更多
+ _vBackBtn.frame=CGRectMake(topLeft-4,top,44,44);
+ // 1.9.12 返回右侧第几集,宽不压居中时钟
+ { CGFloat ex=CGRectGetMaxX(_vBackBtn.frame)-10;
+   _vEpLabel.frame=CGRectMake(ex,top,
+    MIN(140,MAX(0,(w-90)/2-ex-8)),44); }
+ [self videoUpdateEpLabel];
+ // 1.8.93 外屏非全屏:左上返回随播放器控制元素一起显隐,
+ // 不常驻;全屏走顶行返回,内屏/普通屏恢复系统返回。
+ [self videoUpdateOuterBackVisibility];
+ // 1.9.13 隐藏时也保持frame落定,显隐切换只改hidden不跳位
+ _vPageBackBtn.frame=CGRectMake(_poster.frame.origin.x+8,
+  _poster.frame.origin.y+8,44,44);
+ { CGFloat ex=CGRectGetMaxX(_vPageBackBtn.frame)-10;
+   _vPageEpLabel.frame=CGRectMake(ex,_poster.frame.origin.y+8,
+    MIN(140,MAX(0,CGRectGetMaxX(_poster.frame)-ex-8)),44); }
+ if(!_vPageBackBtn.hidden){
+  [_headView bringSubviewToFront:_vPageBackBtn];
+  [_headView bringSubviewToFront:_vPageEpLabel];
+ }
+ _vClockL.frame=CGRectMake((w-90)/2,top,90,44);
+ _vMoreBtn.frame=CGRectMake(w-topRight-44,top,44,44);
+ _vCastView.frame=CGRectMake(w-topRight-88,top,44,44);
+ _vSeekL.frame=CGRectMake((w-120)/2,h/2-72,120,36);
  CGFloat barH=52;
- CGFloat bot=_videoFullscreen?MAX(safe.bottom,6):0;
+ // 1.8.82 底部黑边根因:bot曾取safe.bottom(~34)整段加进
+ // 控制条高度,按钮下方多出约30黑边。全屏只留固定6,
+ // 不按底部安全区撑高(摄像头避让只管四角,不管底边)。
+ CGFloat bot=_videoFullscreen?6:0;
  _videoControls.frame=CGRectMake(0,h-barH-bot,w,barH+bot);
  CGFloat cy=4; // 控制行顶,热区44
- _vPlayBtn.frame=CGRectMake(left-4,cy,44,44);
- _vCurL.frame=CGRectMake(left+40,cy+10,52,24);
- CGFloat durX=w-right-44-44-52;
+ _vPlayBtn.frame=CGRectMake(botLeft-4,cy,44,44);
+ CGFloat curX=botLeft+40;
+ if(_videoFullscreen){ // 下一集在播放暂停右侧
+  _vNextBtn.frame=CGRectMake(botLeft+40,cy,44,44); curX=botLeft+84;
+ }
+ _vCurL.frame=CGRectMake(curX,cy+10,52,24);
+ CGFloat endW=_videoFullscreen?56:44; // 全屏选集/非全屏全屏钮
+ CGFloat durX=w-botRight-endW-44-52;
  _vDurL.frame=CGRectMake(durX,cy+10,52,24);
- _vSysBtn.frame=CGRectMake(w-right-88,cy,44,44);
- _vFullBtn.frame=CGRectMake(w-right-44,cy,44,44);
- _vSlider.frame=CGRectMake(left+92,cy+6,MAX(40,durX-left-96),32);
+ _vSysBtn.frame=CGRectMake(w-botRight-endW-44,cy,44,44);
+ _vFullBtn.frame=CGRectMake(w-botRight-44,cy,44,44);
+ _vEpBtn.frame=CGRectMake(w-botRight-56,cy,56,44);
+ _vSlider.frame=CGRectMake(curX+52,cy+6,MAX(40,durX-curX-56),32);
+ // 1.8.79 右侧面板:宽按屏宽(内屏竖669→320,外屏横678→320,
+ // 窄屏不超62%),全高,内容避右/上下安全区
+ CGFloat panelW=MIN(320,MAX(240,w*0.62));
+ _vSidePanel.frame=CGRectMake(w-panelW,0,panelW,h);
+ _vSideTitle.frame=CGRectMake(16,top,
+  MAX(60,panelW-16-topRight-52),44);
+ _vSideClose.frame=CGRectMake(panelW-topRight-44,top,44,44);
+ _vSideScroll.frame=CGRectMake(0,top+48,panelW,
+  MAX(80,h-top-48-bot));
+ [_videoBox bringSubviewToFront:_vSidePanel];
+ [_videoBox bringSubviewToFront:_vSeekL];
+ if(_vSideMode&&fabs(panelW-_vSideBuiltW)>1)
+  [self videoRebuildSidePanel];
+}
+- (void)videoUpdateEpLabel{
+ // 1.9.12 集号口径与进度显示一致:组内序号优先,集名解析兜底
+ if(!_vEpLabel&&!_vPageEpLabel)return;
+ if(_vEpTextCache&&_vEpTextIndex==self.index&&
+    _vEpTextChapters==self.chapters&&
+    _vEpTextCount==(NSInteger)self.chapters.count){
+  _vEpLabel.text=_vEpTextCache; _vPageEpLabel.text=_vEpTextCache;
+  return;
+ }
+ NSInteger ord=EpisodeOrdinalOf(self.chapters,self.index);
+ NSInteger epNo=ord>=0?ord+1:-1;
+ if(epNo<0&&self.index>=0&&self.index<(NSInteger)self.chapters.count)
+  epNo=EpisodeNumberFromName(S(self.chapters[self.index][@"name"]));
+ if(epNo<0)epNo=self.index+1;
+ NSString*t=[NSString stringWithFormat:@"第%ld集",(long)MAX(1,epNo)];
+ _vEpTextCache=t; _vEpTextIndex=self.index;
+ _vEpTextChapters=self.chapters;
+ _vEpTextCount=(NSInteger)self.chapters.count;
+ _vEpLabel.text=t; _vPageEpLabel.text=t;
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO ep-label text=%@ index=%ld ord=%ld",
+  t,(long)self.index,(long)ord]);
+}
+- (void)videoUpdateClock{
+ NSDateComponents*dc=[[NSCalendar currentCalendar]
+  components:NSCalendarUnitHour|NSCalendarUnitMinute
+  fromDate:[NSDate date]];
+ _vClockL.text=[NSString stringWithFormat:@"%02ld:%02ld",
+  (long)dc.hour,(long)dc.minute];
+}
+- (void)videoApplyControlsVisibility{
+ // 1.9.13 单一真相:_videoControls.hidden决定整套悬浮控件。
+ // 底栏(播放/进度/时间/系统/全屏或选集)由父视图统一;
+ // 全屏顶行(返回/集数/时钟/投屏/更多)、外屏左上返回+集数、
+ // 暂停中央钮全部在这里跟随,不再各处单独写hidden。
+ // 例外只剩状态反馈:加载转圈、失败重试、双击seek提示。
+ if(!_videoControls)return;
+ BOOL show=!_videoControls.hidden;
+ BOOL topShow=show&&_videoFullscreen;
+ _vBackBtn.hidden=!topShow; _vCastView.hidden=!topShow;
+ _vMoreBtn.hidden=!topShow; _vClockL.hidden=!topShow;
+ _vEpLabel.hidden=!topShow;
+ if(topShow)[self videoUpdateClock];
+ [self videoUpdateOuterBackVisibility];
+ BOOL playing=_videoPlayer&&_videoPlayer.rate>0;
+ _vCenterBtn.hidden=!show||playing||_videoSpinner.isAnimating||
+  _videoFailed;
+ NSString*key=[NSString stringWithFormat:@"%d %d %d %d %d %d",
+  show,_videoFullscreen,topShow,
+  _vPageBackBtn?_vPageBackBtn.hidden:YES,
+  _vPageEpLabel?_vPageEpLabel.hidden:YES,_vCenterBtn.hidden];
+ if(![key isEqualToString:_vControlsVisLogKey]){
+  _vControlsVisLogKey=key;
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO controls-vis show=%d fullscreen=%d bottomHidden=%d "
+   @"topHidden=%d pageBackHidden=%d pageEpHidden=%d centerHidden=%d",
+   show,_videoFullscreen,_videoControls.hidden,_vBackBtn.hidden,
+   _vPageBackBtn?_vPageBackBtn.hidden:YES,
+   _vPageEpLabel?_vPageEpLabel.hidden:YES,_vCenterBtn.hidden]);
+ }
 }
 - (void)videoShowControls:(BOOL)show autoHide:(BOOL)autoHide{
  [_videoHideTimer invalidate]; _videoHideTimer=nil;
  _videoControls.hidden=!show;
- _vTitleL.hidden=!show; _vCloseBtn.hidden=!show;
+ [self videoApplyControlsVisibility];
+ if(!show&&_vSideMode)[self videoCloseSidePanel];
  if(show&&autoHide&&_videoPlaying){
   __weak typeof(self)ws=self;
   _videoHideTimer=[NSTimer scheduledTimerWithTimeInterval:3.0
@@ -35455,10 +37224,37 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer*)g
  shouldReceiveTouch:(UITouch*)touch{
- return ![touch.view isKindOfClass:UIControl.class];
+ if([touch.view isKindOfClass:UIControl.class])return NO;
+ if(_vSideMode&&touch.view&&
+    [touch.view isDescendantOfView:_vSidePanel])return NO;
+ if(touch.view==_vCastView||
+    [touch.view isDescendantOfView:_vCastView])return NO;
+ return YES;
 }
-- (void)videoBoxTapped{
+- (void)videoBoxTapped:(UITapGestureRecognizer*)g{
+ // 1.8.80 单击只显隐悬浮元素(按钮/进度条/顶行/时钟)
+ if(_vSideMode){ [self videoCloseSidePanel];
+  [self videoShowControls:YES autoHide:YES]; return; }
  [self videoShowControls:_videoControls.hidden autoHide:YES];
+}
+- (void)videoBoxDoubleTapped:(UITapGestureRecognizer*)g{
+ // 1.8.80 双击三热区2:3:2:左退15/中暂停播放/右进15;
+ // 上下避开顶行与底部控制条(按钮/进度拖动不受影响)
+ if(_vSideMode){ [self videoCloseSidePanel];
+  [self videoShowControls:YES autoHide:YES]; return; }
+ if(!_videoActive||_videoFailed||!_videoPlayer.currentItem){
+  [self videoShowControls:_videoControls.hidden autoHide:YES]; return;
+ }
+ CGPoint pt=[g locationInView:_videoBox];
+ CGFloat w=_videoBox.bounds.size.width;
+ CGFloat topZone=_videoFullscreen?(_vBackBtn.frame.origin.y+44):0;
+ CGFloat botZone=_videoControls.frame.origin.y;
+ if(pt.y<topZone||pt.y>=botZone){
+  [self videoShowControls:_videoControls.hidden autoHide:YES]; return;
+ }
+ if(pt.x<w*2.0/7.0)[self videoSeekBy:-15];
+ else if(pt.x>w*5.0/7.0)[self videoSeekBy:15];
+ else [self videoPlayPauseTapped];
 }
 - (void)videoSyncControls{
  if(!_videoBox)return;
@@ -35469,13 +37265,17 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
    withConfiguration:[UIImageSymbolConfiguration
     configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold]]
   forState:UIControlStateNormal];
- _vCenterBtn.hidden=playing||_videoSpinner.isAnimating||_videoFailed;
- [_vFullBtn setImage:[UIImage systemImageNamed:_videoFullscreen
-   ?@"arrow.down.right.and.arrow.up.left"
-   :@"arrow.up.left.and.arrow.down.right"
-   withConfiguration:[UIImageSymbolConfiguration
-    configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold]]
-  forState:UIControlStateNormal];
+ // 1.8.79 全屏钮只非全屏显;全屏该位选集,下一集只全屏显
+ _vFullBtn.hidden=_videoFullscreen;
+ _vEpBtn.hidden=!_videoFullscreen;
+ _vNextBtn.hidden=!_videoFullscreen;
+ NSInteger nxt=[self videoNeighborIndex];
+ _vNextBtn.enabled=nxt>=0;
+ _vNextBtn.alpha=nxt>=0?1:0.3;
+ if(playing&&fabs(_videoPlayer.rate-_vRate)>0.01)
+  _videoPlayer.rate=_vRate; // 倍速单一真相,ready/切回后不丢
+ [self videoApplyControlsVisibility]; // 1.9.13 与进度条同显隐
+ [self videoUpdateEpLabel];
  double dur=_videoPlayer?
   CMTimeGetSeconds(_videoPlayer.currentItem.duration):0;
  double cur=_videoPlayer?CMTimeGetSeconds(_videoPlayer.currentTime):0;
@@ -35488,6 +37288,470 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   _vSlider.enabled=YES;
  }else _vSlider.enabled=NO;
 }
+
+// ---------- 1.8.79 播放器完善:选集/设置面板/热区/下一集 ----------
+- (NSInteger)videoNeighborIndex{
+ NSArray*groups=[self chapterLineGroups];
+ if(groups.count>=2){
+  NSInteger gi=[self currentLineGroupIndex:groups];
+  NSArray*eps=groups[gi][@"eps"];
+  for(NSUInteger i=0;i<eps.count;i++)
+   if([eps[i] integerValue]==self.index)
+    return i+1<eps.count?[eps[i+1] integerValue]:-1;
+  return -1;
+ }
+ for(NSInteger i=self.index+1;i<(NSInteger)self.chapters.count;i++){
+  NSDictionary*ch=self.chapters[i];
+  if(![ch[@"isVolume"] boolValue]&&[S(ch[@"url"]) length])return i;
+ }
+ return -1;
+}
+- (void)videoNextTapped{
+ NSInteger nxt=[self videoNeighborIndex];
+ if(nxt<0)return;
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO inline next ep=%ld",(long)nxt]);
+ [self pickEpisodeIndex:nxt];
+}
+- (void)videoSeekBy:(double)delta{
+ if(!_videoPlayer||!_videoPlayer.currentItem)return;
+ double dur=CMTimeGetSeconds(_videoPlayer.currentItem.duration);
+ double cur=CMTimeGetSeconds(_videoPlayer.currentTime);
+ if(!isfinite(cur)||cur<0)return;
+ double target=MAX(0,cur+delta);
+ if(isfinite(dur)&&dur>0)target=MIN(target,MAX(0,dur-1));
+ _videoResumePendingSec=0; _videoResumePendingFrac=0;
+ __weak typeof(self)ws=self;
+ [_videoPlayer seekToTime:CMTimeMakeWithSeconds(target,NSEC_PER_SEC)
+  toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+  completionHandler:^(BOOL done){
+   VideoPlayVC*ss=ws; if(ss)[ss videoSaveProgress];
+  }];
+ _vSeekL.text=delta<0?@"-15秒":@"+15秒";
+ _vSeekL.hidden=NO; _vSeekL.alpha=1;
+ UILabel*seekL=_vSeekL;
+ [UIView animateWithDuration:0.35 delay:0.55 options:0
+  animations:^{ seekL.alpha=0; }
+  completion:^(BOOL f){ seekL.hidden=YES; }];
+ [self videoShowControls:YES autoHide:YES];
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO inline tap-seek delta=%.0f target=%.0f",delta,target]);
+}
+- (void)videoEpisodesTapped{ [self videoOpenSidePanel:1]; }
+- (void)videoMoreTapped{ [self videoOpenSidePanel:2]; }
+- (void)videoSideCloseTapped{
+ [self videoCloseSidePanel];
+ [self videoShowControls:YES autoHide:YES];
+}
+- (void)videoCloseSidePanel{
+ _vSideMode=0; _vSidePanel.hidden=YES; _vSideBuiltW=0;
+}
+- (void)videoOpenSidePanel:(NSInteger)mode{
+ // 面板在播放器内右侧展开,不present新页,不退出全屏
+ if(_vSideMode==mode){ [self videoSideCloseTapped]; return; }
+ _vSideMode=mode;
+ _vSideTitle.text=mode==1?@"选集":@"播放设置";
+ _vSidePanel.hidden=NO;
+ [self videoLayoutBox];
+ [self videoRebuildSidePanel];
+ [self videoShowControls:YES autoHide:NO];
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO inline side-panel mode=%ld fs=%d",(long)mode,_videoFullscreen]);
+}
+- (UIButton*)videoSideBtn:(NSString*)title tag:(NSInteger)tag
+                   current:(BOOL)cur{
+ UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
+ [b setTitle:title forState:UIControlStateNormal];
+ [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+ b.titleLabel.font=[UIFont systemFontOfSize:15
+  weight:cur?UIFontWeightSemibold:UIFontWeightRegular];
+ b.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+ b.backgroundColor=[UIColor.whiteColor
+  colorWithAlphaComponent:cur?0.28:0.10];
+ b.layer.cornerRadius=10; b.tag=tag;
+ [b addTarget:self action:@selector(videoSideBtnTapped:)
+  forControlEvents:UIControlEventTouchUpInside];
+ [_vSideScroll addSubview:b];
+ return b;
+}
+- (UILabel*)videoSideLabel:(NSString*)t y:(CGFloat)y w:(CGFloat)w{
+ UILabel*l=[UILabel new];
+ l.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+ l.textColor=[UIColor.whiteColor colorWithAlphaComponent:0.75];
+ l.text=t; l.frame=CGRectMake(16,y,w,22);
+ [_vSideScroll addSubview:l];
+ return l;
+}
+- (BOOL)videoSkipEnabled{
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ if([ud objectForKey:@"liuyue.video.skipEnabled"])
+  return [ud boolForKey:@"liuyue.video.skipEnabled"];
+ // 旧版无开关:任一秒数>0视为开
+ return [ud doubleForKey:@"liuyue.video.skipHead"]>0||
+        [ud doubleForKey:@"liuyue.video.skipTail"]>0;
+}
+- (void)videoRebuildSidePanel{
+ if(!_vSideMode||!_vSideScroll)return;
+ for(UIView*v in [_vSideScroll.subviews copy])
+  [v removeFromSuperview];
+ CGFloat panelW=_vSidePanel.bounds.size.width;
+ if(panelW<=0)return;
+ _vSideBuiltW=panelW;
+ CGFloat cw=panelW-32; // 1.8.80 内容左右各16,右侧不避栏
+ CGFloat y=8;
+ if(_vSideMode==1){
+  NSArray*groups=[self chapterLineGroups];
+  NSMutableArray*idxs=[NSMutableArray array];
+  if(groups.count>=2){
+   NSInteger gi=[self currentLineGroupIndex:groups];
+   [idxs addObjectsFromArray:groups[gi][@"eps"]];
+  }else{
+   for(NSUInteger i=0;i<self.chapters.count;i++){
+    NSDictionary*ch=self.chapters[i];
+    if(![ch[@"isVolume"] boolValue]&&[S(ch[@"url"]) length])
+     [idxs addObject:@(i)];
+   }
+  }
+  // 1.8.83 选集圆角矩形颗粒网格,不一行一集;集多纵向滚动多页
+  NSInteger cols=cw>=260?3:2;
+  CGFloat gap=8,cellH=44;
+  CGFloat cellW=(cw-gap*(cols-1))/cols;
+  for(NSUInteger k=0;k<idxs.count;k++){
+   NSInteger i=[idxs[k] integerValue];
+   NSString*name=S(self.chapters[i][@"name"]);
+   if(!name.length)name=[NSString stringWithFormat:@"第%ld集",
+    (long)(i+1)];
+   // 1.8.97 面板颗粒放不下完整集名时自动去掉「第」字
+   if(name.length>2&&[name hasPrefix:@"第"]&&
+      isdigit([name characterAtIndex:1])&&
+      [name sizeWithAttributes:@{NSFontAttributeName:
+       [UIFont systemFontOfSize:15]}].width>cellW-12)
+    name=[name substringFromIndex:1];
+   BOOL cur=i==self.index;
+   UIButton*b=[self videoSideBtn:name
+    tag:100000+i current:cur];
+   b.contentHorizontalAlignment=
+    UIControlContentHorizontalAlignmentCenter;
+   b.contentEdgeInsets=UIEdgeInsetsMake(0,6,0,6);
+   b.titleLabel.font=[UIFont systemFontOfSize:15
+    weight:cur?UIFontWeightSemibold:UIFontWeightRegular];
+   b.titleLabel.adjustsFontSizeToFitWidth=YES;
+   b.titleLabel.minimumScaleFactor=0.75;
+   b.layer.cornerRadius=10;
+   if(cur){ // 当前集颗粒高亮,一眼定位
+    b.backgroundColor=[UIColor.whiteColor
+     colorWithAlphaComponent:0.92];
+    [b setTitleColor:UIColor.blackColor
+     forState:UIControlStateNormal];
+   }
+   NSInteger row=(NSInteger)k/cols,col=(NSInteger)k%cols;
+   b.frame=CGRectMake(16+col*(cellW+gap),
+    y+row*(cellH+gap),cellW,cellH);
+  }
+  if(idxs.count)
+   y+=((idxs.count+cols-1)/cols)*(cellH+gap)-gap;
+  else{
+   [self videoSideLabel:@"暂无选集" y:y w:cw]; y+=30;
+  }
+ }else{
+  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+  // 1.8.80 倍速一排不换行:6钮均分内容宽
+  [self videoSideLabel:@"倍速" y:y w:cw]; y+=28;
+  NSArray*rates=@[@0.5,@0.75,@1.0,@1.25,@1.5,@2.0];
+  CGFloat rbw=(cw-6*(rates.count-1))/rates.count;
+  for(NSUInteger i=0;i<rates.count;i++){
+   double r=[rates[i] doubleValue];
+   UIButton*b=[self videoSideBtn:
+    [NSString stringWithFormat:@"%@x",
+     r==1?@"1":[NSString stringWithFormat:@"%g",r]]
+    tag:200000+(NSInteger)i current:fabs(r-_vRate)<0.01];
+   b.titleLabel.font=[UIFont systemFontOfSize:13
+    weight:fabs(r-_vRate)<0.01?UIFontWeightSemibold
+                              :UIFontWeightRegular];
+   b.titleLabel.adjustsFontSizeToFitWidth=YES;
+   b.titleLabel.minimumScaleFactor=0.8;
+   b.frame=CGRectMake(16+i*(rbw+6),y,rbw,40);
+  }
+  y+=52;
+  // 1.8.80 跳过片头片尾两行:第一行开关,第二行左右分设步进器
+  BOOL skipOn=[self videoSkipEnabled];
+  UILabel*skipL=[self videoSideLabel:@"跳过片头片尾" y:y w:cw-60];
+  skipL.frame=CGRectMake(16,y+4,cw-60,22);
+  _vSkipSwitch=[UISwitch new];
+  _vSkipSwitch.on=skipOn;
+  _vSkipSwitch.frame=CGRectMake(16+cw-51,y,51,31);
+  [_vSkipSwitch addTarget:self
+   action:@selector(videoSkipSwitchTapped:)
+   forControlEvents:UIControlEventValueChanged];
+  [_vSideScroll addSubview:_vSkipSwitch];
+  y+=40;
+  double headV=[ud doubleForKey:@"liuyue.video.skipHead"];
+  double tailV=[ud doubleForKey:@"liuyue.video.skipTail"];
+  CGFloat half=(cw-8)/2;
+  for(NSInteger kind=0;kind<2;kind++){
+   CGFloat gx=16+kind*(half+8);
+   double v=kind?tailV:headV;
+   // 步进器:[-][手输秒][+],标签朝中间靠(左组靠右/右组靠左)
+   UIButton*minus=[self videoSideBtn:@"−"
+    tag:(kind?400001:300001) current:NO];
+   UIButton*plus=[self videoSideBtn:@"+"
+    tag:(kind?400002:300002) current:NO];
+   UITextField*field=[UITextField new];
+   field.text=[NSString stringWithFormat:@"%.0f",v];
+   field.tag=kind?2:1;
+   field.keyboardType=UIKeyboardTypeNumberPad;
+   field.textAlignment=NSTextAlignmentCenter;
+   field.textColor=UIColor.whiteColor;
+   field.font=[UIFont monospacedDigitSystemFontOfSize:15
+    weight:UIFontWeightSemibold];
+   field.backgroundColor=[UIColor.whiteColor
+    colorWithAlphaComponent:0.12];
+   field.layer.cornerRadius=8;
+   field.accessibilityLabel=kind?@"跳过片尾秒数":@"跳过片头秒数";
+   [field addTarget:self action:@selector(videoSkipFieldChanged:)
+    forControlEvents:UIControlEventEditingDidEnd|
+     UIControlEventEditingDidEndOnExit];
+   UIToolbar*bar=[[UIToolbar alloc]
+    initWithFrame:CGRectMake(0,0,320,44)];
+   bar.items=@[[[UIBarButtonItem alloc]
+     initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+     target:nil action:nil],
+    [[UIBarButtonItem alloc] initWithTitle:@"完成"
+     style:UIBarButtonItemStyleDone target:self
+     action:@selector(videoSkipDoneTapped)]];
+   field.inputAccessoryView=bar;
+   [_vSideScroll addSubview:field];
+   if(kind)_vSkipTailField=field; else _vSkipHeadField=field;
+   UILabel*lab=[UILabel new];
+   lab.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+   lab.textColor=[UIColor.whiteColor colorWithAlphaComponent:0.85];
+   lab.text=kind?@"片尾":@"片头";
+   lab.textAlignment=kind?NSTextAlignmentLeft:NSTextAlignmentRight;
+   [_vSideScroll addSubview:lab];
+   CGFloat bw=30,fw=42,lw=32,gap=3;
+   CGFloat total=bw+gap+fw+gap+bw+gap+lw; // 143≈half
+   CGFloat sx=gx+MAX(0,(half-total)/2);
+   if(kind){ // 右组:标签靠左(朝中),步进器在右
+    lab.frame=CGRectMake(sx,y,lw,40);
+    minus.frame=CGRectMake(sx+lw+gap,y,bw,40);
+    field.frame=CGRectMake(sx+lw+gap+bw+gap,y,fw,40);
+    plus.frame=CGRectMake(sx+lw+gap+bw+gap+fw+gap,y,bw,40);
+   }else{ // 左组:步进器在左,标签靠右(朝中)
+    minus.frame=CGRectMake(sx,y,bw,40);
+    field.frame=CGRectMake(sx+bw+gap,y,fw,40);
+    plus.frame=CGRectMake(sx+bw+gap+fw+gap,y,bw,40);
+    lab.frame=CGRectMake(sx+bw+gap+fw+gap+bw+gap,y,lw,40);
+   }
+   minus.enabled=plus.enabled=field.enabled=skipOn;
+   minus.alpha=plus.alpha=field.alpha=lab.alpha=skipOn?1:0.35;
+  }
+  y+=52;
+  // 1.8.80 定时关闭一排不换行:5钮均分
+  double remain=_vSleepEnd>0?
+   MAX(0,(_vSleepEnd-[NSDate date].timeIntervalSince1970)/60):0;
+  [self videoSideLabel:_vSleepEnd>0?
+   [NSString stringWithFormat:@"定时关闭（剩约%.0f分钟）",remain]
+   :@"定时关闭" y:y w:cw];
+  y+=28;
+  NSArray*sleeps=@[@0,@15,@30,@60,@90];
+  CGFloat sbw=(cw-6*(sleeps.count-1))/sleeps.count;
+  for(NSUInteger i=0;i<sleeps.count;i++){
+   double v=[sleeps[i] doubleValue];
+   BOOL cur=v==0?_vSleepEnd<=0:
+    (_vSleepEnd>0&&fabs(remain-v)<2);
+   UIButton*b=[self videoSideBtn:v==0?@"关":
+    [NSString stringWithFormat:@"%.0f分钟",v]
+    tag:500000+(NSInteger)i current:cur];
+   b.titleLabel.font=[UIFont systemFontOfSize:13
+    weight:cur?UIFontWeightSemibold:UIFontWeightRegular];
+   b.titleLabel.adjustsFontSizeToFitWidth=YES;
+   b.titleLabel.minimumScaleFactor=0.8;
+   b.frame=CGRectMake(16+i*(sbw+6),y,sbw,40);
+  }
+  y+=56;
+  UIButton*pip=[self videoSideBtn:@"小窗播放" tag:600000
+   current:NO];
+  pip.frame=CGRectMake(16,y,cw,48); y+=56;
+ }
+ _vSideScroll.contentSize=CGSizeMake(panelW,y+16);
+ if(_vSideMode==1){ // 1.8.83 点开自动定位当前集所在行(上方留两行)
+  NSArray*groups=[self chapterLineGroups];
+  NSInteger ord=-1;
+  if(groups.count>=2){
+   NSArray*eps=groups[[self currentLineGroupIndex:groups]][@"eps"];
+   for(NSUInteger i=0;i<eps.count;i++)
+    if([eps[i] integerValue]==self.index){ord=(NSInteger)i;break;}
+  }else{
+   NSInteger o=0;
+   for(NSUInteger i=0;i<self.chapters.count;i++){
+    NSDictionary*ch=self.chapters[i];
+    if([ch[@"isVolume"] boolValue]||![S(ch[@"url"]) length])continue;
+    if((NSInteger)i==self.index){ord=o;break;}
+    o++;
+   }
+  }
+  if(ord>=0){
+   NSInteger cols=cw>=260?3:2;
+   NSInteger row=ord/cols;
+   CGFloat maxOff=MAX(0,y+16-_vSideScroll.bounds.size.height);
+   CGFloat target=8+row*(44+8)-2*(44+8);
+   _vSideScroll.contentOffset=CGPointMake(0,
+    MIN(maxOff,MAX(0,target)));
+   CrashLogWrite([NSString stringWithFormat:
+    @"VIDEO inline episodes-grid ord=%ld row=%ld cols=%ld off=%.0f",
+    (long)ord,(long)row,(long)cols,
+    _vSideScroll.contentOffset.y]);
+  }
+ }
+}
+- (void)pictureInPictureController:
+    (AVPictureInPictureController*)c
+    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:
+    (void(^)(BOOL))completion{
+ [self videoShowControls:YES autoHide:YES];
+ [self videoSyncControls];
+ if(completion)completion(YES);
+ CrashLogWrite(@"VIDEO inline pip restore");
+}
+- (void)pictureInPictureControllerDidStopPictureInPicture:
+    (AVPictureInPictureController*)c{
+ [self videoSyncControls];
+ CrashLogWrite(@"VIDEO inline pip stop");
+}
+- (void)videoSkipSave:(double)v tail:(BOOL)tail{
+ v=MIN(600,MAX(0,round(v)));
+ [[NSUserDefaults standardUserDefaults] setDouble:v
+  forKey:tail?@"liuyue.video.skipTail":@"liuyue.video.skipHead"];
+ if(!tail)_vSkipDoneGen=0; else _vTailDoneGen=0;
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO inline skip%@=%.0f",tail?@"Tail":@"Head",v]);
+}
+- (void)videoSkipSwitchTapped:(UISwitch*)sw{
+ [self.view endEditing:YES];
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ [ud setBool:sw.on forKey:@"liuyue.video.skipEnabled"];
+ if(sw.on){ // 打开默认片头片尾各30秒(已有值保留)
+  if([ud doubleForKey:@"liuyue.video.skipHead"]<=0)
+   [self videoSkipSave:30 tail:NO];
+  if([ud doubleForKey:@"liuyue.video.skipTail"]<=0)
+   [self videoSkipSave:30 tail:YES];
+ }
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO inline skip-enabled=%d",sw.on]);
+ [self videoRebuildSidePanel];
+}
+- (void)videoSkipFieldChanged:(UITextField*)f{
+ [self videoSkipSave:f.text.doubleValue tail:f.tag==2];
+ if(_vSideMode==2)[self videoRebuildSidePanel];
+}
+- (void)videoSkipDoneTapped{ [self.view endEditing:YES]; }
+- (void)videoSideBtnTapped:(UIButton*)b{
+ NSInteger tag=b.tag;
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ if(tag>=100000&&tag<200000){ // 选集:关面板同页切集,不退全屏
+  [self videoCloseSidePanel];
+  [self pickEpisodeIndex:tag-100000];
+  return;
+ }
+ if(tag>=200000&&tag<300000){
+  NSArray*rates=@[@0.5,@0.75,@1.0,@1.25,@1.5,@2.0];
+  _vRate=[rates[tag-200000] doubleValue];
+  [ud setDouble:_vRate forKey:@"liuyue.video.rate"];
+  if(_videoPlayer&&_videoPlayer.rate>0)_videoPlayer.rate=_vRate;
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO inline rate=%.2f",_vRate]);
+ }else if(tag>=300000&&tag<500000){
+  // 1.8.80 步进器±5秒:300001/2片头-/+,400001/2片尾-/+
+  [self.view endEditing:YES];
+  BOOL tail=tag>=400000;
+  double cur=[ud doubleForKey:tail?@"liuyue.video.skipTail"
+                                  :@"liuyue.video.skipHead"];
+  double v=cur+((tag%10)==2?5:-5);
+  [self videoSkipSave:v tail:tail];
+ }else if(tag>=500000&&tag<600000){
+  NSArray*sleeps=@[@0,@15,@30,@60,@90];
+  double v=[sleeps[tag-500000] doubleValue];
+  [_vSleepTimer invalidate]; _vSleepTimer=nil; _vSleepEnd=0;
+  if(v>0){
+   _vSleepEnd=[NSDate date].timeIntervalSince1970+v*60;
+   __weak typeof(self)ws=self;
+   _vSleepTimer=[NSTimer scheduledTimerWithTimeInterval:v*60
+    repeats:NO block:^(NSTimer*t){
+     VideoPlayVC*ss=ws; if(!ss)return;
+     ss->_vSleepEnd=0;
+     if(ss->_videoPlayer&&ss->_videoPlayer.rate>0)
+      [ss videoPlayPauseTapped];
+     [ss videoShowControls:YES autoHide:NO];
+     if(ss->_vSideMode==2)[ss videoRebuildSidePanel];
+     CrashLogWrite(@"VIDEO inline sleep-fired");
+    }];
+  }
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO inline sleep min=%.0f",v]);
+ }else if(tag==600000){
+  [self videoPiPTapped];
+  return;
+ }
+ [self videoRebuildSidePanel];
+}
+- (void)videoPiPTapped{
+ if(![AVPictureInPictureController
+      isPictureInPictureSupported]||!_videoLayer){
+  UIAlertController*ac=[UIAlertController
+   alertControllerWithTitle:@"小窗播放不可用"
+   message:@"当前设备或播放状态不支持画中画。"
+   preferredStyle:UIAlertControllerStyleAlert];
+  [ac addAction:[UIAlertAction actionWithTitle:@"好"
+   style:UIAlertActionStyleDefault handler:nil]];
+  [self presentViewController:ac animated:YES completion:nil];
+  return;
+ }
+ if(!_vPiP){
+  _vPiP=[[AVPictureInPictureController alloc]
+   initWithPlayerLayer:_videoLayer];
+  _vPiP.delegate=self;
+  if([_vPiP respondsToSelector:
+      @selector(setCanStartPictureInPictureAutomaticallyFromInline:)])
+   _vPiP.canStartPictureInPictureAutomaticallyFromInline=YES;
+ }
+ [self videoCloseSidePanel];
+ [_vPiP startPictureInPicture];
+ CrashLogWrite(@"VIDEO inline pip start");
+}
+- (void)videoCheckSkip{
+ if(!_videoActive||!_videoPlaying||!_videoPlayer||
+    !_videoPlayer.currentItem)return;
+ double dur=CMTimeGetSeconds(_videoPlayer.currentItem.duration);
+ double cur=CMTimeGetSeconds(_videoPlayer.currentTime);
+ if(!isfinite(dur)||dur<=0||!isfinite(cur)||cur<0)return;
+ if(![self videoSkipEnabled])return;
+ NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
+ double head=[ud doubleForKey:@"liuyue.video.skipHead"];
+ if(head>0&&_vSkipDoneGen!=_videoGen&&cur<head-1&&
+    _videoResumePendingSec<=head&&dur>head+30){
+  _vSkipDoneGen=_videoGen;
+  [_videoPlayer seekToTime:CMTimeMakeWithSeconds(head,NSEC_PER_SEC)
+   toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+   completionHandler:nil];
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO inline skip-head to=%.0f",head]);
+  return;
+ }
+ double tail=[ud doubleForKey:@"liuyue.video.skipTail"];
+ if(tail>0&&_vTailDoneGen!=_videoGen&&dur>tail+30&&
+    cur>=dur-tail){
+  _vTailDoneGen=_videoGen;
+  NSInteger nxt=[self videoNeighborIndex];
+  CrashLogWrite([NSString stringWithFormat:
+   @"VIDEO inline skip-tail next=%ld",(long)nxt]);
+  if(nxt>=0)[self pickEpisodeIndex:nxt];
+  else{ [_videoPlayer pause]; _videoPlaying=NO;
+   [self videoSaveProgress];
+   [self videoShowControls:YES autoHide:NO];
+   [self videoSyncControls]; [self refreshUI]; }
+ }
+}
+
 - (NSString*)videoProgressKey{
  NSString*idv=[S(self.book[@"bookUrl"]) length]?S(self.book[@"bookUrl"])
   :[NSString stringWithFormat:@"%@|%@",
@@ -35505,7 +37769,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  NSDictionary*ch=_videoLoadedIndex<(NSInteger)self.chapters.count?
   self.chapters[_videoLoadedIndex]:@{};
  SaveProgressUnified(self.book,self.source,_videoLoadedIndex,
-  ch[@"name"]?:@"",self.chapters.count,frac,-1,-1);
+  ch[@"name"]?:@"",EffectiveChapterCount(self.chapters),frac,-1,-1);
  [[NSUserDefaults standardUserDefaults] setObject:
   @{@"index":@(_videoLoadedIndex),@"sec":@(cur),@"dur":@(dur),
     @"time":@([[NSDate date] timeIntervalSince1970])}
@@ -35515,10 +37779,16 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
 - (void)videoSetFullscreen:(BOOL)fs why:(NSString*)why{
  if(_videoFullscreen==fs){ [self.view setNeedsLayout]; return; }
  _videoFullscreen=fs;
+ if(!fs&&_vSideMode)[self videoCloseSidePanel];
  _bottomBar.hidden=YES; // 1.8.19 底部悬浮栏已删,退出全屏不复活
  _scroll.hidden=fs;
  [self.navigationController setNavigationBarHidden:fs animated:YES];
  [self setNeedsStatusBarAppearanceUpdate];
+ // 1.8.80 竖屏全屏状态栏漏显:探针顶层窗根VC缓存旧外观,
+ // 只刷自己不够,同步刷探针窗(转场落定后再补一刷)
+ ProbeOverlayRefreshStatusBar();
+ dispatch_async(dispatch_get_main_queue(),^{
+  ProbeOverlayRefreshStatusBar(); });
  [self.view setNeedsLayout]; [self.view layoutIfNeeded];
  [self videoShowControls:YES autoHide:YES];
  [self videoSyncControls];
@@ -35545,6 +37815,10 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   }
  }
 }
+- (void)videoPageBackTapped{ // 1.8.92 外屏左上尖角:回上一页
+ CrashLogWrite(@"VIDEO inline page-back outer");
+ [self.navigationController popViewControllerAnimated:YES];
+}
 - (void)videoPlayPauseTapped{
  if(!_videoPlayer)return;
  if(_videoPlayer.rate>0){
@@ -35556,7 +37830,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   [as setCategory:AVAudioSessionCategoryPlayback
    mode:AVAudioSessionModeDefault options:0 error:nil];
   [as setActive:YES error:nil];
-  [_videoPlayer play]; _videoPlaying=YES;
+  [_videoPlayer play]; _videoPlayer.rate=_vRate; _videoPlaying=YES;
   [self videoShowControls:YES autoHide:YES];
  }
  [self videoSyncControls]; [self refreshUI];
@@ -35564,7 +37838,37 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
   @"VIDEO inline toggle playing=%d ep=%ld",
   _videoPlaying,(long)_videoLoadedIndex]);
 }
-- (void)videoCloseTapped{ [self videoStop:@"close-x"]; }
+- (void)videoCloseTapped{ [self videoStop:@"close-x"]; } // 旧入口保留
+// 1.9.2 换集即时反应:探针坐实点选后取流约2.2秒(源站两段
+// 串行请求),旧版这段时间上一集继续播、加载圈在海报层被
+// 视频框盖住,看着像没反应。点选瞬间先存旧集进度、停播并
+// 卸掉旧画面,黑底+视频层加载圈+进度归零,取流回来
+// presentPlayer 再上新集。全屏/非全屏同一入口,全屏不退出。
+- (void)videoBeginSwitchToIndex:(NSInteger)idx{
+ if(self.isAudio||!_videoActive||_videoLoadedIndex==idx)return;
+ NSInteger was=_videoLoadedIndex;
+ [self videoSaveProgress]; // 先存旧集,卸 item 后存不了
+ _videoGen++; // 旧集在途形态重试/超时回调全部作废
+ if(_videoPlayer){
+  [_videoPlayer pause];
+  [_videoPlayer replaceCurrentItemWithPlayerItem:nil];
+ }
+ _videoPlaying=NO; _videoFailed=NO;
+ _vErrorL.hidden=YES; _vRetryBtn.hidden=YES; _vWebBtn.hidden=YES;
+ _videoLoadedIndex=idx;
+ _videoResumePendingSec=0; _videoResumePendingFrac=0;
+ _vSkipDoneGen=0; _vTailDoneGen=0;
+ _videoBox.hidden=NO;
+ _vSlider.value=0; _vSlider.enabled=NO;
+ _vCurL.text=@"0:00"; _vDurL.text=@"--:--";
+ [_videoBox bringSubviewToFront:_videoSpinner];
+ [_videoSpinner startAnimating];
+ [self videoShowControls:YES autoHide:NO]; // 1.9.13 中央钮由统一入口按转圈状态隐藏
+ [self videoSyncControls];
+ CrashLogWrite([NSString stringWithFormat:
+  @"VIDEO switch-immediate ep=%ld was=%ld fullscreen=%d",
+  (long)idx,(long)was,_videoFullscreen]);
+}
 - (void)videoStop:(NSString*)reason{
  [self videoSaveProgress];
  _videoGen++; // 在途形态重试全部作废
@@ -35572,9 +37876,13 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  _videoPlaying=NO; _videoActive=NO; _videoLoadedIndex=-1;
  _videoFailed=NO; _vErrorL.hidden=YES;
  _vRetryBtn.hidden=YES; _vWebBtn.hidden=YES;
- _videoSuppressAutoFS=NO; _videoResumePendingSec=0;
+ _videoSuppressAutoFS=NO; _videoResumePendingSec=0; _videoResumePendingFrac=0;
  [_videoSpinner stopAnimating];
  [_videoHideTimer invalidate]; _videoHideTimer=nil;
+ if(_vSideMode)[self videoCloseSidePanel];
+ [_vSleepTimer invalidate]; _vSleepTimer=nil; _vSleepEnd=0;
+ if(_vPiP.isPictureInPictureActive)
+  [_vPiP stopPictureInPicture];
  BOOL wasFS=_videoFullscreen;
  if(wasFS)[self videoSetFullscreen:NO why:reason];
  _videoBox.hidden=YES;
@@ -35662,7 +37970,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
 }
 - (void)videoScrubEnded:(UISlider*)sl{
  double dur=CMTimeGetSeconds(_videoPlayer.currentItem.duration);
- _videoScrubbing=NO; _videoResumePendingSec=0;
+ _videoScrubbing=NO; _videoResumePendingSec=0; _videoResumePendingFrac=0;
  if(!_videoPlayer||!isfinite(dur)||dur<=0)return;
  double target=dur*sl.value;
  __weak typeof(self)ws=self;
@@ -35680,6 +37988,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  if(!_videoPlayer){
   _videoPlayer=[AVPlayer new];
   _videoPlayer.muted=NO; _videoPlayer.volume=1.0;
+  _videoPlayer.allowsExternalPlayback=YES; // 投屏
   _videoLayer.player=_videoPlayer;
   __weak typeof(self)ws=self;
   _videoTimeObs=[_videoPlayer addPeriodicTimeObserverForInterval:
@@ -35691,6 +38000,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
     double now=[NSDate date].timeIntervalSince1970;
     if(ss->_videoPlaying&&now-ss->_videoLastSave>5)
      [ss videoSaveProgress];
+    [ss videoCheckSkip]; // 1.8.79 跳片头/片尾
    }];
   [NSNotificationCenter.defaultCenter addObserver:self
    selector:@selector(videoItemEnded:)
@@ -35932,23 +38242,36 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
    _videoFailBase=[NSURL URLWithString:S(ch[@"url"]).length?
     S(ch[@"url"]):(ref.length?ref:S(source[@"bookSourceUrl"]))]; }
  _videoBox.hidden=NO;
- _vTitleL.text=[NSString stringWithFormat:@"%@ · %@",
-  S(self.book[@"name"]),S(ch[@"name"])];
  [_videoSpinner startAnimating];
  _vSlider.value=0; _vCurL.text=@"0:00"; _vDurL.text=@"--:--";
  // 续播:同集已存分秒,ready后seek(近片头/片尾不续)
- _videoResumePendingSec=0;
+ _videoResumePendingSec=0; _videoResumePendingFrac=0;
  NSDictionary*vp=[[NSUserDefaults standardUserDefaults]
   dictionaryForKey:[self videoProgressKey]];
- if(vp&&[vp[@"index"] integerValue]==idx){
+ NSInteger ordIdx=EpisodeOrdinalOf(self.chapters,idx);
+ if(vp&&([vp[@"index"] integerValue]==idx||
+    (ordIdx>=0&&EpisodeOrdinalOf(self.chapters,
+      [vp[@"index"] integerValue])==ordIdx))){
   double sec=[vp[@"sec"] doubleValue];
   double dur=[vp[@"dur"] doubleValue];
   if(sec>5&&dur>0&&sec<dur-10)_videoResumePendingSec=sec;
  }
+ if(_videoResumePendingSec<=5){ // 1.8.87 无分秒记录时按已存比例续播
+  NSDictionary*prog=LoadProgress(self.book,self.source);
+  if(prog&&([prog[@"index"] integerValue]==idx||
+     (ordIdx>=0&&EpisodeOrdinalOf(self.chapters,
+       [prog[@"index"] integerValue])==ordIdx))){
+   double frac=[prog[@"fraction"] doubleValue];
+   if(frac>0.01&&frac<0.97)_videoResumePendingFrac=frac;
+  }
+ }
  [self.view setNeedsLayout]; [self.view layoutIfNeeded];
  if(!_videoFullscreen) // 选集在下方点播:滚回顶部看画面
-  [_scroll setContentOffset:CGPointMake(0,-_scroll.contentInset.top)
-   animated:YES];
+  // 1.8.76 顶部真相是 adjustedContentInset(导航栏下82),
+  // contentInset.top 恒0:旧版滚到 offset=0,视频框顶16被
+  // 导航栏标题行(0~82灰条)盖住66pt,点了播放才挡画面。
+  [_scroll setContentOffset:
+   CGPointMake(0,-_scroll.adjustedContentInset.top) animated:YES];
  [self videoShowControls:YES autoHide:YES];
  [self videoSyncControls]; [self refreshUI];
  YueDuOrientationRefresh(self.view.window,@"inlineVideoStart");
@@ -36000,6 +38323,11 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
       @"av ready variant=%@",v[@"name"]]];
      [host->_videoSpinner stopAnimating];
      double resume=host->_videoResumePendingSec;
+     if(resume<=5&&host->_videoResumePendingFrac>0){
+      double rdur=CMTimeGetSeconds(player.currentItem.duration);
+      if(isfinite(rdur)&&rdur>0)resume=rdur*host->_videoResumePendingFrac;
+     }
+     host->_videoResumePendingFrac=0;
      if(resume>5){
       host->_videoResumePendingSec=0;
       [player seekToTime:CMTimeMakeWithSeconds(resume,NSEC_PER_SEC)
@@ -36015,7 +38343,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
      tryNext([NSString stringWithFormat:@"%@Failed",v[@"name"]]);
     };
     [player replaceCurrentItemWithPlayerItem:item];
-    [player play]; host->_videoPlaying=YES;
+    [player play]; player.rate=host->_vRate; host->_videoPlaying=YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
       (int64_t)(8.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
      if(!settled&&attempt==myAttempt&&gen==host->_videoGen&&
@@ -36039,6 +38367,11 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
      [loader logProbe:@"av ready variant=loader"];
      [host->_videoSpinner stopAnimating];
      double resume=host->_videoResumePendingSec;
+     if(resume<=5&&host->_videoResumePendingFrac>0){
+      double rdur=CMTimeGetSeconds(player.currentItem.duration);
+      if(isfinite(rdur)&&rdur>0)resume=rdur*host->_videoResumePendingFrac;
+     }
+     host->_videoResumePendingFrac=0;
      if(resume>5){
       host->_videoResumePendingSec=0;
       [player seekToTime:CMTimeMakeWithSeconds(resume,NSEC_PER_SEC)
@@ -36052,7 +38385,7 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
      presentWeb(@"loaderFailed");
     };
     [player replaceCurrentItemWithPlayerItem:li];
-    [player play]; host->_videoPlaying=YES;
+    [player play]; player.rate=host->_vRate; host->_videoPlaying=YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
       (int64_t)(15.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
      if(!settled&&attempt==myAttempt&&gen==host->_videoGen&&
@@ -36083,7 +38416,10 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  UILabel*_introTitle,*_introL,*_progressL;
  NSMutableDictionary*_meta; BOOL _expanded; BOOL _loading; NSInteger _gen;
  BOOL _needsLogin; BOOL _loginAlertShown; BOOL _fallback; BOOL _directDone;
+ BOOL _autoplayNextOpen; // 1.8.87 继续观看直达自动播,openChapter消费
  NSString*_coverURL; NSString*_diag;
+ BOOL _topRowHidden; NSString*_topChromeLogKey; // 1.9.4 顶部标题行形态
+ UIRefreshControl*_refreshCtl; // 1.9.5 下拉刷新(替代刷新按钮)
 }
 // 详情页与底部 tab 分离：不显示 tabbar（搜索栈/书架栈/迁移后都一样），返回回上一页
 - (instancetype)init{ self=[super init]; if(self)self.hidesBottomBarWhenPushed=YES; return self; }
@@ -36100,24 +38436,38 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
 }
 - (UIButton*)pill:(NSString*)icon filled:(BOOL)filled action:(SEL)sel{
  UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
- UIButtonConfiguration*cfg=filled?[UIButtonConfiguration filledButtonConfiguration]
-                                 :[UIButtonConfiguration tintedButtonConfiguration];
+ UIButtonConfiguration*cfg=[UIButtonConfiguration filledButtonConfiguration];
  cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
  cfg.image=[UIImage systemImageNamed:icon];
  cfg.imagePadding=6;
  b.configuration=cfg;
+ AppThemeStyleButton(b,22,NO); // 1.8.94 普通按钮主题前景+默认文字
  [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
  return b;
 }
 - (void)viewDidLoad{ [super viewDidLoad];
  self.view.backgroundColor=AppThemeBgColor(); // 1.6.54 全页统一分组底
  self.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever;
- self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
-   initWithImage:[UIImage systemImageNamed:@"arrow.clockwise"] style:UIBarButtonItemStylePlain
-   target:self action:@selector(manualReload)];
+ self.navigationItem.title=@""; // 1.9.4 顶部标题文字去掉,下方大标题保留
+ // 1.9.5 只保留系统返回常显:刷新按钮去掉,改下拉刷新。
+ // 导航栏不再隐藏——1.9.4隐藏导航栏连右栏系统返回/刷新一起
+ // 拿掉,转场后layout才落定所以约一秒后消失。标题已空,
+ // 导航栏只剩系统返回(外屏/内屏横屏在右栏信号下,竖屏左上)。
+ self.navigationItem.rightBarButtonItem=nil;
+ self.navigationItem.hidesBackButton=NO;
  _meta=[NSMutableDictionary dictionary];
  _scroll=[UIScrollView new]; [self.view addSubview:_scroll];
+ _scroll.alwaysBounceVertical=YES; // 1.9.5 内容不满屏也能下拉刷新
+ _refreshCtl=[UIRefreshControl new];
+ [_refreshCtl addTarget:self action:@selector(pullRefresh)
+   forControlEvents:UIControlEventValueChanged];
+ _scroll.refreshControl=_refreshCtl;
+ // 1.9.4 顶部边距自定版(外屏/横屏30,竖屏安全区+16),不靠adjustedInset二次计算
+ _scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
  _content=[UIView new]; [_scroll addSubview:_content];
+ // 1.8.94 信息页各层背景与主题背景统一
+ _scroll.backgroundColor=AppThemeBgColor();
+ _content.backgroundColor=AppThemeBgColor();
  _cover=[UIImageView new]; _cover.contentMode=UIViewContentModeScaleAspectFill;
  _cover.clipsToBounds=YES; _cover.layer.cornerRadius=8;
  _cover.backgroundColor=UIColor.tertiarySystemGroupedBackgroundColor; // 1.6.54 封面占位三级分组色
@@ -36130,6 +38480,8 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  _lastL=[self label:14 weight:UIFontWeightRegular color:UIColor.secondaryLabelColor];
  for(UILabel*l in @[_nameL,_authorL,_kindL,_wordL,_srcL,_lastL]){ // 1.5.2 右侧文字单行
    l.numberOfLines=1; l.lineBreakMode=NSLineBreakByTruncatingTail; }
+ // 1.9.11 名称/演员超长各最多两行,其余行仍单行
+ _nameL.numberOfLines=2; _authorL.numberOfLines=2;
  _tocBtn=[self pill:@"list.bullet" filled:NO action:@selector(openToc)];
  [_content addSubview:_tocBtn];
  _switchBtn=[self pill:@"arrow.triangle.2.circlepath" filled:NO action:@selector(switchSource:)];
@@ -36140,6 +38492,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  _introTitle.text=@"简介";
  _introL=[self label:15 weight:UIFontWeightRegular color:UIColor.labelColor];
  _expandBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+ _expandBtn.tintColor=UIColor.labelColor;
  [_expandBtn setTitle:@"展开" forState:UIControlStateNormal];
  _expandBtn.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeft;
  [_expandBtn addTarget:self action:@selector(toggleExpand) forControlEvents:UIControlEventTouchUpInside];
@@ -36149,17 +38502,52 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  _progressL.numberOfLines=1; _progressL.lineBreakMode=NSLineBreakByTruncatingTail;
  _bottomBar=[UIView new];
  [self.view addSubview:_bottomBar];
- AppThemeApplyGlassToView(_bottomBar,0); // 1.8.58
+ // 1.8.94 底部白条取消:底栏与页面同主题背景,不垫卡色/玻璃
+ _bottomBar.backgroundColor=AppThemeBgColor();
  [_bottomBar addSubview:_progressL]; // 从滚动内容移到固定底栏,不再被底栏遮住
  _shelfBtn=[self pill:@"" filled:NO action:@selector(toggleShelf)];
  [_bottomBar addSubview:_shelfBtn];
  _readBtn=[self pill:@"" filled:YES action:@selector(startRead)];
  [_bottomBar addSubview:_readBtn];
+ // 1.9.1 已在库则补记当前入口并带回全部已知入口,换源按钮即时可用
+ self.alternatives=RememberAltSources(self.book,self.source,self.alternatives);
  [self applyBook];
  [self reload];
 }
+
+// 1.9.4 顶部标题行:外屏/右栏横屏标题行去掉(顶部暂留30边距);
+// 竖屏(内屏/iPad/普通屏)只去标题文字,按钮行高度不变。
+// 1.9.5 非右栏横屏(iPad/普通屏)导航行是真行,内容仍在
+// 安全区下16不与系统返回重叠;右栏横屏返回在右栏,顶30不变。
+- (BOOL)detailTopRowHiddenForSize:(CGSize)size{
+ BOOL outer=self.view.window?YueDuWindowIsOuter(self.view.window)
+   :(size.width<600&&self.view.safeAreaInsets.right>=60);
+ return outer||(size.width>size.height&&
+   self.view.safeAreaInsets.right>=60);
+}
+- (void)detailUpdateTopChrome:(BOOL)animated{
+ if(!self.navigationController||
+    self.navigationController.topViewController!=self)return;
+ _topRowHidden=[self detailTopRowHiddenForSize:self.view.bounds.size];
+ // 1.9.5 导航栏恒显只为系统返回常显(标题已空无标题行);
+ // 不再隐藏,避免右栏返回转场后消失。
+ if(self.navigationController.navigationBarHidden)
+  [self.navigationController setNavigationBarHidden:NO animated:animated];
+ self.navigationItem.hidesBackButton=NO;
+}
+- (void)viewWillTransitionToSize:(CGSize)size
+ withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)co{
+ [super viewWillTransitionToSize:size withTransitionCoordinator:co];
+ __weak typeof(self)ws=self;
+ [co animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>ctx){
+   DetailVC*ss=ws; if(ss)[ss detailUpdateTopChrome:NO];
+ } completion:^(id<UIViewControllerTransitionCoordinatorContext>ctx){
+   DetailVC*ss=ws; if(!ss||ctx.isCancelled)return;
+   [ss detailUpdateTopChrome:NO]; [ss.view setNeedsLayout];
+ }];
+}
 - (void)applyBook{
- self.title=self.book[@"name"];
+ self.title=nil; self.navigationItem.title=@""; // 1.9.4 换源刷新不写回顶部标题
  _meta=[NSMutableDictionary dictionary];
  for(NSString*k in @[@"name",@"author",@"kind",@"lastChapter",@"wordCount",@"chapterCount",@"cover",@"intro"])
    if([S(self.book[k]) length])_meta[k]=self.book[k];
@@ -36234,7 +38622,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
    NSNumberFormatter*f=[NSNumberFormatter new]; f.numberStyle=NSNumberFormatterDecimalStyle;
    NSInteger metaChap=[_meta[@"chapterCount"] integerValue];
    if(!ChapterCountPlausible(metaChap,_meta[@"wordCount"],video))metaChap=0;
-   NSUInteger tocN=self.chapters.count?:(NSUInteger)metaChap;
+   NSUInteger tocN=self.chapters.count?EffectiveChapterCount(self.chapters):(NSUInteger)metaChap;
    NSString*n=[f stringFromNumber:@(tocN)]?:[NSString stringWithFormat:@"%lu",(unsigned long)tocN];
    [self setBtn:_tocBtn title:_fallback
      ?[NSString stringWithFormat:@"%@ (%@ · 备用通道)",tocName,n]
@@ -36266,7 +38654,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
    if(video||audio) // 1.8.69 第几集+该集已看分钟
      _progressL.text=[NSString stringWithFormat:@"%@进度：%@",
        video?@"观看":@"收听",
-       EpisodeProgressText(self.book,self.source,idx,audio)];
+       EpisodeProgressText(self.book,self.source,idx,audio,self.chapters)];
    else
      _progressL.text=[NSString stringWithFormat:@"阅读进度：%ld/%ld · %.0f%% · %@",
        (long)(idx+1),(long)total,pct,progName];
@@ -36312,6 +38700,8 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  [self.view setNeedsLayout];
 }
 - (void)viewDidLayoutSubviews{ [super viewDidLayoutSubviews];
+ // 1.9.4 折叠形态变化同步顶部行(转场期由viewWillAppear/transition管,不抢)
+ if(!self.transitionCoordinator)[self detailUpdateTopChrome:NO];
  if(UIApplication.sharedApplication.applicationState!=
     UIApplicationStateActive&&!gMorphSettling)return; // 1.8.3 morph落定期放行,Will快照下按新形态排
  UIEdgeInsets safe=self.view.safeAreaInsets;
@@ -36332,20 +38722,43 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  _content.frame=CGRectMake(sl,0,cw,10);
  BOOL video=[self isVideo];
  _cover.contentMode=video?UIViewContentModeScaleAspectFit:UIViewContentModeScaleAspectFill; // 1.5.2 视频海报显示全图
- // 1.5.3 海报高度固定:右侧六行全预留(含后加载的字数/章节行),空行也占位,
+ // 1.9.4 海报定版150x200(原约113x151);右侧六行仍全预留不塌行,
  // 数据后到只填字不改行数/海报高/下方按钮位置,不跳动
  NSArray<UILabel*>*rows=@[_nameL,_authorL,_kindL,_wordL,_srcL,_lastL];
- CGFloat coverH=0;
- for(UILabel*l in rows)coverH+=ceil(l.font.lineHeight)+7;
- coverH-=7;
- CGFloat coverW=coverH*0.75;
- CGFloat tx=16+coverW+14, tw=cw-tx-16, y=16;
+ CGFloat coverW=150, coverH=200;
+ // 顶部定版:外屏/横屏整行去掉后视觉顶30;竖屏按钮行不变,
+ // 内容在安全区(状态+导航行)下方16,与原adjustedInset口径一致
+ BOOL hideTop=[self detailTopRowHiddenForSize:CGSizeMake(W,H)];
+ _topRowHidden=hideTop;
+ CGFloat topY=hideTop?30:safe.top+16;
+ // 1.9.5 海报这一行右侧避让80:只外屏/右栏横屏(hideTop同口径,
+ // 右栏信号+系统返回在右),竖屏右距仍16。下方按钮行不避。
+ CGFloat tx=16+coverW+14, tw=cw-tx-(hideTop?80:16), y=topY;
  for(UILabel*l in rows){
    CGFloat lh=ceil(l.font.lineHeight);
-   l.frame=CGRectMake(tx,y,tw,lh); y+=lh+7;
+   // 1.9.11 名称/演员按实测占高(1~2行封顶,空行仍留一行不塌),
+   // 超两行尾部省略;其余行单行定高。下方按钮取海报/文字列
+   // 较高者(btnY已MAX),两行时不压海报不重叠。
+   CGFloat rh=lh;
+   if(l==_nameL||l==_authorL){
+     CGSize fit=[l sizeThatFits:CGSizeMake(tw,CGFLOAT_MAX)];
+     rh=MIN(lh*2,MAX(lh,ceil(fit.height)));
+   }
+   l.frame=CGRectMake(tx,y,tw,rh); y+=rh+7;
  }
- _cover.frame=CGRectMake(16,16,coverW,coverH);
- CGFloat btnY=MAX(16+coverH,y)+16;
+ _cover.frame=CGRectMake(16,topY,coverW,coverH);
+ CGFloat btnY=MAX(topY+coverH,y)+16;
+ NSString*topKey=[NSString stringWithFormat:@"%.0fx%.0f %d %.0f %.0f %d",
+   W,H,hideTop,topY,safe.top,
+   self.navigationController.navigationBarHidden];
+ if(![topKey isEqualToString:_topChromeLogKey]){
+  _topChromeLogKey=topKey;
+  CrashLogWrite([NSString stringWithFormat:
+   @"DETAIL top-row %.0fx%.0f hide=%d navHidden=%d topY=%.0f "
+   @"safeTop=%.0f cover=%.0fx%.0f back=sys refresh=pull",W,H,hideTop,
+   self.navigationController.navigationBarHidden,topY,safe.top,
+   coverW,coverH]);
+ }
  CGFloat half=(cw-32-12)/2;
  _tocBtn.frame=CGRectMake(16,btnY,half,44);
  _switchBtn.frame=CGRectMake(16+half+12,btnY,half,44);
@@ -36362,9 +38775,13 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  _scroll.contentSize=CGSizeMake(W,iy+24);
 }
 - (void)viewWillAppear:(BOOL)animated{ [super viewWillAppear:animated];
+ [self detailUpdateTopChrome:animated]; // 1.9.4 外屏/横屏去标题行,竖屏留按钮行
  [self refreshUI]; // 从阅读页返回时进度标签跟上最新章
  // 进入详情自动后台加载目录（目录条数即章数）；首次失败时再次进入重试
  if(!self.chapters.count&&!_loading&&_gen>0)[self reload];
+}
+- (void)viewWillDisappear:(BOOL)animated{ [super viewWillDisappear:animated];
+ // 1.9.5 本页不再隐藏导航栏,离开不改导航显隐,下一页按各自口径
 }
 - (void)toggleExpand{ _expanded=!_expanded; [self refreshUI]; }
 // 把详情（及它上面的目录等页面）从当前栈整体迁到书架/视频 tab 的栈，并切到该 tab。
@@ -36399,7 +38816,10 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
    __weak typeof(self)ws=self;
    UIAlertController*ac=[UIAlertController
      alertControllerWithTitle:@"删除本地书"
-     message:[NSString stringWithFormat:@"删除《%@》及本地章节文件？",
+     message:[NSString stringWithFormat:
+       [LocalRecordById(S(self.book[@"localId"]))[@"altSources"] count]
+        ?@"删除《%@》及本地章节文件？已合并的在线入口将恢复为在线记录保留在书架。"
+        :@"删除《%@》及本地章节文件？",
        S(self.book[@"name"])]
      preferredStyle:UIAlertControllerStyleAlert];
    [ac addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -36421,7 +38841,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  for(NSString*k in @[@"name",@"author",@"kind",@"lastChapter",@"wordCount",@"cover",@"intro"])
    if([S(_meta[k]) length])b[k]=_meta[k];
  if(self.info.length)b[@"intro"]=self.info;
- SaveRecord(b,self.source);
+ SaveRecordWithAlts(b,self.source,self.alternatives);
  [self refreshUI];
  [self moveToShelfTabIfNeeded]; // 加入书架/视频后切对应 tab 并在该 tab 打开详情
 }
@@ -36447,6 +38867,15 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  NSDictionary*prog=LoadProgress(self.book,self.source);
  NSInteger idx=prog?[prog[@"index"] integerValue]:0;
  if(idx<0||idx>=(NSInteger)self.chapters.count)idx=0;
+ // 1.8.87 信息页点继续观看进来直接播放并续播上次进度;
+ // 新片无进度点开始播放直接播第一集。选集/阅读收听不自动播
+ if(!prog&&[self isVideo]){ // 第一集=第一个可播集,不落卷名行
+  for(NSUInteger i=0;i<self.chapters.count;i++){
+   NSDictionary*c=self.chapters[i];
+   if(![c[@"isVolume"] boolValue]&&[S(c[@"url"]) length]){idx=(NSInteger)i;break;}
+  }
+ }
+ _autoplayNextOpen=[self isVideo];
  [self moveToShelfTabIfNeeded]; // 开始/继续阅读（播放）切对应 tab 打开
  [self openChapter:idx];
 }
@@ -36468,9 +38897,9 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
      handler:^(UIAlertAction*a){
        if(cur)return;
        BOOL wasIn=InShelf(self.book,self.source);
-       if(wasIn)RemoveRecord(self.book,self.source);
        self.book=e; self.source=src;
-       if(wasIn)SaveRecord(e,src);
+       // 1.9.1 只切当前入口:不删记录,入口名单/分组/进度由 Save 合并保留
+       if(wasIn)SaveRecordWithAlts(e,src,self.alternatives);
        DetailMetaInvalidate(e,src); // 换源强制重拉，不吃旧缓存
        [self applyBook]; [self loadDetailForce:YES];
      }]];
@@ -36479,6 +38908,10 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  ac.popoverPresentationController.sourceView=sender;
  ac.popoverPresentationController.sourceRect=sender.bounds;
  [self presentViewController:ac animated:YES completion:nil];
+}
+- (void)pullRefresh{ // 1.9.5 下拉刷新=原刷新按钮的强制重拉
+ CrashLogWrite(@"DETAIL pull-refresh");
+ [self manualReload];
 }
 - (void)manualReload{
  if(IsLocalBook(self.book)){ [self loadDetailForce:NO]; return; }
@@ -36597,7 +39030,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
          st->_meta[@"chapterCount"]=[NSString stringWithFormat:@"%lu",
            (unsigned long)chs.count];
        }
-       if(finished)st->_loading=NO;
+       if(finished){ st->_loading=NO; [st->_refreshCtl endRefreshing]; }
        if([S(st.book[@"intro"]) length])st.info=st.book[@"intro"];
        [st loadCover:S(st.book[@"cover"])];
        [st refreshUI];
@@ -36735,7 +39168,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
    dispatch_async(dispatch_get_main_queue(),^{
      DetailForegroundEnded(); // 详情前台结束，放行预取
      if(gen!=self->_gen)return;
-     self->_loading=NO;
+     self->_loading=NO; [self->_refreshCtl endRefreshing]; // 1.9.5
      [self applyDetailEntry:entry];
      for(NSString*k in meta) if([S(meta[k]) length])self->_meta[k]=meta[k];
      { NSString*vr=EntryVideoReasonMeta(self.book,source,self->_meta);
@@ -36751,7 +39184,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
        self->_fallback=usedFallback;
      }
      if(chs.count){
-       NSString*cc=[NSString stringWithFormat:@"%lu",(unsigned long)chs.count];
+       NSString*cc=[NSString stringWithFormat:@"%lu",(unsigned long)EffectiveChapterCount(chs)];
        self->_meta[@"chapterCount"]=cc;
        // 回写搜索条目（返回搜索结果即显示章数）与本地记录
        if([self.book isKindOfClass:NSMutableDictionary.class])
@@ -36760,7 +39193,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
          if([e2 isKindOfClass:NSMutableDictionary.class]&&
             [S(e2[@"bookUrl"]) isEqualToString:S(self.book[@"bookUrl"])])
            ((NSMutableDictionary*)e2)[@"chapterCount"]=cc;
-       UpdateRecordChapterCount(self.book,self.source,chs.count,self->_meta);
+       UpdateRecordChapterCount(self.book,self.source,EffectiveChapterCount(chs),self->_meta);
        // 目录写回预取缓存，再进详情先显目录再后台刷新
        TocCacheSave(self.book,self.source,chs,usedFallback);
        if([entry isKindOfClass:NSMutableDictionary.class]){
@@ -36798,7 +39231,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
        self->_loginAlertShown=YES;
        UIAlertController*ac=[UIAlertController
          alertControllerWithTitle:[NSString stringWithFormat:@"%@需要登录",S(source[@"bookSourceName"])]
-         message:@"目录获取失败，该书源需要登录。登录后返回点刷新重试。"
+         message:@"目录获取失败，该书源需要登录。登录后返回下拉刷新重试。"
          preferredStyle:UIAlertControllerStyleAlert];
        __weak typeof(self)ws=self;
        [ac addAction:[UIAlertAction actionWithTitle:@"去登录" style:UIAlertActionStyleDefault
@@ -36851,6 +39284,7 @@ static void StopRetainedAudioForOtherMedia(NSString*reason){
  // 1.7.65 听书同落播放页走音频播放,不进阅读页
  VideoPlayVC*vp=[VideoPlayVC new];
  vp.isAudio=[self isAudio];
+ vp.autoplay=_autoplayNextOpen&&!vp.isAudio; _autoplayNextOpen=NO;
  vp.book=self.book; vp.source=source;
  vp.alternatives=self.alternatives;
  vp.chapters=self.chapters; vp.meta=[_meta copy];
@@ -36893,7 +39327,9 @@ static NSDictionary *BookForRecord(NSDictionary*r,BOOL isVideo,NSDictionary**out
 static DetailVC *DetailForRecord(NSDictionary*r,BOOL isVideo){
  NSDictionary*src=nil;
  NSDictionary*book=BookForRecord(r,isVideo,&src);
- DetailVC*d=[DetailVC new]; d.book=book; d.source=src; d.alternatives=@[book];
+ DetailVC*d=[DetailVC new]; d.book=book; d.source=src;
+ NSArray*alts=AlternativesForRecord(r,isVideo);
+ d.alternatives=alts.count?alts:@[book]; // 1.9.1 库里攒下的入口带进详情换源
  return d;
 }
 // 书架/视频记录详情元数据预取（只元数据，不拉目录/正文）
@@ -37325,7 +39761,7 @@ static NSString *WordTextShort(NSString*w){
  [_header addSubview:_sourceBtn];
  _precise=[[NSUserDefaults standardUserDefaults] boolForKey:@"liuyue.preciseSearch"];
  UILabel*pl=[[UILabel alloc]init];
- pl.text=@"精准"; pl.font=[UIFont systemFontOfSize:13]; pl.textColor=UIColor.secondaryLabelColor;
+ pl.text=@"精准搜索"; pl.font=[UIFont systemFontOfSize:13]; pl.textColor=UIColor.secondaryLabelColor;
  pl.tag=77; [_header addSubview:pl];
  _preciseSwitch=[[UISwitch alloc]init];
  _preciseSwitch.on=_precise;
@@ -37436,7 +39872,7 @@ static NSString *WordTextShort(NSString*w){
  CGFloat swW=MAX(_preciseSwitch.bounds.size.width,51);
  _preciseSwitch.frame=CGRectMake(right-swW,48,swW,31);
  UILabel*pl=[_header viewWithTag:77];
- pl.frame=CGRectMake(right-swW-40,48,36,32); pl.textAlignment=NSTextAlignmentRight;
+ pl.frame=CGRectMake(right-swW-64,48,60,32); pl.textAlignment=NSTextAlignmentRight; // 1.9.7 精准搜索四字宽
  // 1.6.61 insetGrouped分割线由系统按卡片内边距排,不再手动设separatorInset
 }
 - (void)scopeSegChanged{
@@ -37474,9 +39910,8 @@ static NSString *WordTextShort(NSString*w){
  NSMutableArray*srcItems=[NSMutableArray array];
  NSArray*all=[Engine shared].sources;
  for(NSUInteger i=0;i<all.count;i++){
-   NSString*badge=SourceLoginBadge(all[i]);
-   NSString*title=badge.length?[NSString stringWithFormat:@"%@ · 🔒 %@",SourceDisplayName(all[i]),badge]
-                               :SourceDisplayName(all[i]);
+   // 1.9.7 选择书源只显示名字,不带登录状态
+   NSString*title=SourceDisplayName(all[i]);
    UIAction*a=[UIAction actionWithTitle:title image:nil identifier:nil
      handler:^(__kindof UIAction*act){
        [ws setScope:curScope source:(NSInteger)i];
@@ -37560,7 +39995,7 @@ static NSString *WordTextShort(NSString*w){
    NSDictionary*display=@{@"name":r[@"name"]?:@"",@"author":r[@"author"]?:@"",
      @"status":@"",@"lastChapter":r[@"lastChapter"]?:@"",@"intro":r[@"intro"]?:@"",
      @"wordCount":r[@"wordCount"]?:@"",@"chapterCount":r[@"chapterCount"]?:@"",
-     @"cover":r[@"cover"]?:@"",@"kind":r[@"sourceName"]?:@"",
+     @"cover":r[@"cover"]?:@"",@"kind":DisplayNameForSourceName(S(r[@"sourceName"])),
      @"entryType":etype};
    [scored addObject:@{@"book":book,@"source":src,@"isVideo":@(isVideo),
      @"display":display,@"score":@(score),@"order":@(order)}];
@@ -37767,7 +40202,7 @@ static NSString *WordTextShort(NSString*w){
        // 同组各源状态镜像显示（完成条数/失败码一致）
        for(NSDictionary*one in grp)
          for(NSMutableDictionary*st in self->_sourceStatus)
-           if([st[@"name"] isEqualToString:S(one[@"bookSourceName"])])
+           if([st[@"url"] isEqualToString:S(one[@"bookSourceUrl"])])
              st[@"count"]=@([st[@"count"] integerValue]+(NSInteger)found.count),
              st[@"state"]=[st[@"count"] integerValue]?[NSString stringWithFormat:@"完成 %ld 条",(long)[st[@"count"] integerValue]]
                :(status==-1?@"超时":(status?[NSString stringWithFormat:@"失败 %ld",(long)status]:@"无结果"));
@@ -37819,7 +40254,9 @@ static NSString *WordTextShort(NSString*w){
    NSDictionary*src=allSrc[si];
    [activeSources addObject:src];
    // 1.6.40 状态行带源下标,顶部源名可直接点按跳转到该源结果
-   [_sourceStatus addObject:[@{@"name":S(src[@"bookSourceName"]),@"state":@"请求中…",
+   // 1.9.7 状态行显示改名,关联只认bookSourceUrl(ID),原名不进显示
+   [_sourceStatus addObject:[@{@"name":SourceDisplayName(src),
+     @"url":S(src[@"bookSourceUrl"]),@"state":@"请求中…",
      @"srcIndex":@(si)} mutableCopy]];
  }
  [self refreshVisible]; [_spin startAnimating];
@@ -39968,14 +42405,14 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
      MIN(1,MAX(0,[prog[@"fraction"] doubleValue])))/
      (double)total*100.0)):0; // 0.3.9 同详情口径
    if(isVideo) // 1.8.69 与详情同口径:第几集+已看分钟
-     self.progressLabel.text=EpisodeProgressText(r,src,idx,NO);
+     self.progressLabel.text=EpisodeProgressText(r,src,idx,NO,nil);
    else
      self.progressLabel.text=total?[NSString stringWithFormat:@"%ld/%ld · %.0f%%",(long)(idx+1),(long)total,pct]
                                 :[NSString stringWithFormat:@"%ld · %.0f%%",(long)(idx+1),pct];
  } else {
    NSMutableArray*meta=[NSMutableArray array];
    if([S(r[@"author"]) length])[meta addObject:S(r[@"author"])];
-   if([S(r[@"sourceName"]) length])[meta addObject:S(r[@"sourceName"])];
+   if([S(r[@"sourceName"]) length])[meta addObject:DisplayNameForSourceName(S(r[@"sourceName"]))];
    self.progressLabel.text=[meta componentsJoinedByString:@" · "];
  }
  // 本地书：导入封面图或首字生成图
@@ -40020,6 +42457,198 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
 }
 @end
 
+// 1.9.9 整理页:排序菜单「整理」进入,按归一化同名分组列出重名
+// 条目,每组勾选保留条(默认第一条),可单组合并或全部批量合并。
+// 合并走MergeRecordsManual同一入口(入口并入换源名单、进度
+// 取最新),只手动触发,不逐源验证。1.9.10 只同类型分组
+// (书籍/听书/漫画/视频互不并),本地参与且默认保留本地。
+@interface OrganizeVC : UITableViewController
+@property(nonatomic,strong)NSString*recordKey;
+@property(nonatomic,copy)void(^onDone)(void);
+@end
+@implementation OrganizeVC{
+ NSMutableArray*_groups; // {name,records,keep}
+}
+- (instancetype)init{
+ return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+- (void)viewDidLoad{ [super viewDidLoad];
+ self.title=@"整理";
+ self.view.backgroundColor=AppThemeBgColor();
+ self.tableView.backgroundColor=AppThemeBgColor();
+ self.navigationItem.rightBarButtonItem=
+  [[UIBarButtonItem alloc]initWithTitle:@"全部合并"
+   style:UIBarButtonItemStylePlain target:self
+   action:@selector(mergeAllTapped)];
+ [self rebuildGroups];
+}
+- (void)rebuildGroups{
+ NSMutableArray*all=[NSMutableArray array];
+ if([self.recordKey isEqualToString:@"bookRecords"])
+  [all addObjectsFromArray:LocalBookRecords()];
+ [all addObjectsFromArray:[[NSUserDefaults standardUserDefaults]
+   arrayForKey:self.recordKey]?:@[]];
+ NSMutableArray*order=[NSMutableArray array];
+ NSMutableDictionary*byKey=[NSMutableDictionary dictionary];
+ for(NSDictionary*r in all){
+  NSString*nn=NormKey(r[@"name"]);
+  if(!nn.length)continue;
+  NSString*type=RecordMergeType(r,MergeRecordTable(r,self.recordKey));
+  NSString*gk=[NSString stringWithFormat:@"%@|%@",type,nn];
+  NSMutableArray*g=byKey[gk];
+  if(!g){ g=[NSMutableArray array]; byKey[gk]=g; [order addObject:gk]; }
+  [g addObject:r];
+ }
+ _groups=[NSMutableArray array];
+ for(NSString*gk in order){
+  NSArray*recs=byKey[gk];
+  if(recs.count<2)continue;
+  NSInteger keep=0;
+  for(NSUInteger i=0;i<recs.count;i++)
+   if([S(recs[i][@"localId"]) length]){ keep=(NSInteger)i; break; }
+  [_groups addObject:[@{@"name":S(recs.firstObject[@"name"]),
+    @"type":RecordMergeType(recs.firstObject,
+      MergeRecordTable(recs.firstObject,self.recordKey)),
+    @"records":recs,@"keep":@(keep)} mutableCopy]];
+ }
+ self.navigationItem.rightBarButtonItem.enabled=_groups.count>0;
+ if(!_groups.count){
+  UILabel*lb=[UILabel new];
+  lb.text=@"没有同类型重名条目";
+  lb.textColor=UIColor.secondaryLabelColor;
+  lb.textAlignment=NSTextAlignmentCenter;
+  self.tableView.backgroundView=lb;
+ }else self.tableView.backgroundView=nil;
+ [self.tableView reloadData];
+ CrashLogWrite([NSString stringWithFormat:
+  @"ORGANIZE groups=%lu key=%@",(unsigned long)_groups.count,
+  self.recordKey]);
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView*)t{
+ return _groups.count;
+}
+- (NSInteger)tableView:(UITableView*)t
+ numberOfRowsInSection:(NSInteger)s{
+ return [_groups[s][@"records"] count];
+}
+- (UIView*)tableView:(UITableView*)t
+ viewForHeaderInSection:(NSInteger)s{
+ NSDictionary*g=_groups[s];
+ UIView*v=[UIView new];
+ UILabel*lb=[UILabel new];
+ lb.text=[NSString stringWithFormat:@"%@ · %@ · %lu条",g[@"name"],
+  g[@"type"],(unsigned long)[g[@"records"] count]];
+ lb.font=[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+ lb.textColor=UIColor.labelColor;
+ lb.translatesAutoresizingMaskIntoConstraints=NO;
+ [v addSubview:lb];
+ UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];
+ [b setTitle:@"合并" forState:UIControlStateNormal];
+ b.titleLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+ b.tag=s;
+ [b addTarget:self action:@selector(mergeGroupTapped:)
+  forControlEvents:UIControlEventTouchUpInside];
+ b.translatesAutoresizingMaskIntoConstraints=NO;
+ [v addSubview:b];
+ [NSLayoutConstraint activateConstraints:@[
+  [lb.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:20],
+  [lb.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+  [lb.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor
+   constant:-8],
+  [b.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-20],
+  [b.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+  [b.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+  [b.heightAnchor constraintEqualToConstant:44]]];
+ return v;
+}
+- (CGFloat)tableView:(UITableView*)t heightForHeaderInSection:(NSInteger)s{
+ return 44;
+}
+- (UITableViewCell*)tableView:(UITableView*)t
+ cellForRowAtIndexPath:(NSIndexPath*)ip{
+ UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"org"];
+ if(!c)c=[[UITableViewCell alloc]
+  initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"org"];
+ NSDictionary*g=_groups[ip.section];
+ NSDictionary*r=g[@"records"][ip.row];
+ BOOL local=[S(r[@"localId"]) length]>0;
+ c.textLabel.text=local?@"本地导入"
+  :DisplayNameForSourceName(S(r[@"sourceName"]));
+ c.detailTextLabel.text=S(r[@"author"]).length?S(r[@"author"])
+  :(local?@"本地书籍":@"");
+ c.detailTextLabel.textColor=UIColor.secondaryLabelColor;
+ c.accessoryType=([g[@"keep"] integerValue]==ip.row)
+  ?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+ c.selectionStyle=UITableViewCellSelectionStyleNone;
+ AppThemeApplyCardCell(c,t);
+ return c;
+}
+- (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
+ // 含本地时保留条恒为本地(可在多个本地间选),在线行不可改保留
+ NSArray*recs=_groups[ip.section][@"records"];
+ BOOL hasLocal=NO;
+ for(NSDictionary*r in recs)if([S(r[@"localId"]) length])hasLocal=YES;
+ if(hasLocal&&![S(recs[ip.row][@"localId"]) length])return;
+ _groups[ip.section][@"keep"]=@(ip.row); // 点行改保留条
+ [t reloadSections:[NSIndexSet indexSetWithIndex:ip.section]
+  withRowAnimation:UITableViewRowAnimationNone];
+}
+// 合并一组:保留条不动,其余逐条并入。每条按存储身份在
+// 最新数据里重新定位(本地/在线跨表),防串条。
+- (NSInteger)mergeGroup:(NSDictionary*)g{
+ NSArray*recs=g[@"records"];
+ NSInteger keep=[g[@"keep"] integerValue];
+ if(keep<0||keep>=(NSInteger)recs.count)keep=0;
+ // 含本地时保留本地(与MergeRecordsManual本地优先一致)
+ for(NSUInteger i=0;i<recs.count;i++)
+  if([S(recs[i][@"localId"]) length]&&
+     ![S(recs[keep][@"localId"]) length])keep=(NSInteger)i;
+ NSString*toKey=MergeRecordIdentity(recs[keep]);
+ NSString*toTable=MergeRecordTable(recs[keep],self.recordKey);
+ NSInteger done=0;
+ for(NSUInteger i=0;i<recs.count;i++){
+  if((NSInteger)i==keep)continue;
+  if(MergeRecordsManual(MergeRecordTable(recs[i],self.recordKey),
+                         MergeRecordIdentity(recs[i]),toTable,toKey))
+   done++;
+ }
+ return done;
+}
+- (void)finishMerge:(NSInteger)done{
+ CrashLogWrite([NSString stringWithFormat:
+  @"ORGANIZE merged=%ld key=%@",(long)done,self.recordKey]);
+ [self rebuildGroups];
+ if(self.onDone)self.onDone();
+}
+- (void)mergeGroupTapped:(UIButton*)b{
+ if(b.tag<0||b.tag>=(NSInteger)_groups.count)return;
+ [self finishMerge:[self mergeGroup:_groups[b.tag]]];
+}
+- (void)mergeAllTapped{
+ if(!_groups.count)return;
+ NSInteger extra=0;
+ for(NSDictionary*g in _groups)extra+=[g[@"records"] count]-1;
+ UIAlertController*ac=[UIAlertController
+  alertControllerWithTitle:[NSString stringWithFormat:
+   @"合并%lu组重名？",(unsigned long)_groups.count]
+  message:[NSString stringWithFormat:
+   @"共%ld条将并入各组打勾的保留条(只同类型合并,含本地时默认保留本地),在线入口保留在换源名单里点换源可切,进度取最新一条。",
+   (long)extra]
+  preferredStyle:UIAlertControllerStyleAlert];
+ [ac addAction:[UIAlertAction actionWithTitle:@"取消"
+  style:UIAlertActionStyleCancel handler:nil]];
+ __weak typeof(self)ws=self;
+ [ac addAction:[UIAlertAction actionWithTitle:@"全部合并"
+  style:UIAlertActionStyleDefault handler:^(UIAlertAction*a){
+   OrganizeVC*s=ws; if(!s)return;
+   NSInteger done=0;
+   for(NSDictionary*g in [s->_groups copy])done+=[s mergeGroup:g];
+   [s finishMerge:done];
+  }]];
+ [self presentViewController:ac animated:YES completion:nil];
+}
+@end
+
 @interface ListVC : UIViewController <UICollectionViewDataSource,UICollectionViewDelegateFlowLayout,UIDocumentPickerDelegate,UITableViewDataSource,UITableViewDelegate,UITableViewDragDelegate,UITableViewDropDelegate>
 @property(nonatomic,strong)NSString*recordKey; @property(nonatomic,strong)NSString*emptyText;
 - (void)importURLs:(NSArray<NSURL*>*)urls;
@@ -40040,6 +42669,7 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
  BOOL _selecting; NSMutableSet*_selected; // 1.5.7 多选:记录键集合
  NSLayoutConstraint*_headerTop; CGFloat _frozenTop; // 1.5.24
  BOOL _topFrozen,_topAppeared; CGSize _lastTopSize; // 1.5.30
+ NSTimeInterval _topGuardUntil; NSInteger _topGuardForm; // 1.9.6 返回守卫
  CGFloat _lastCollWidth; // 1.5.34 展开/直开排布不一致:格宽按中间宽缓存
  BOOL _bgLayoutDirty; BOOL _foregroundSettling; // 1.7.98 回前台同步落定中
  NSString*_lastSettleKey; // 1.7.99 同几何不重复落定失效
@@ -40053,10 +42683,25 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
 - (UIMenu*)sortMenu{ // 1.8.20 单一真相,分组排与外屏顶栏排序钮共用
  __weak typeof(self)ws=self;
  return [UIMenu menuWithChildren:@[
+  [UIMenu menuWithTitle:@"" image:nil identifier:nil
+   options:UIMenuOptionsDisplayInline children:@[
    [UIAction actionWithTitle:@"最近添加" image:nil identifier:nil handler:^(__kindof UIAction*a){
      ListVC*s=ws; s->_sortByName=NO; [s reload]; }],
    [UIAction actionWithTitle:@"按名称" image:nil identifier:nil handler:^(__kindof UIAction*a){
-     ListVC*s=ws; s->_sortByName=YES; [s reload]; }]]];
+     ListVC*s=ws; s->_sortByName=YES; [s reload]; }]]],
+  // 1.9.9 整理入口:进整理页批量合并重名
+  [UIAction actionWithTitle:@"整理" image:nil identifier:nil handler:^(__kindof UIAction*a){
+    ListVC*s=ws; if(!s)return;
+    OrganizeVC*vc=[OrganizeVC new];
+    vc.recordKey=s.recordKey;
+    __weak ListVC*wl=s;
+    vc.onDone=^{ [wl reload]; };
+    if(s.navigationController)
+     [s.navigationController pushViewController:vc animated:YES];
+    else [s presentViewController:
+     [[UINavigationController alloc]initWithRootViewController:vc]
+     animated:YES completion:nil];
+  }]]];
 }
 - (NSArray*)records{
  NSArray*all=[[NSUserDefaults standardUserDefaults] arrayForKey:self.recordKey]?:@[];
@@ -40220,6 +42865,19 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
 // 共5处直写)。返回是否真改。
 - (BOOL)applyHeaderTop:(CGFloat)t{
  if(t<=8||fabs(t-_frozenTop)<=0.5)return NO;
+ // 1.9.6 详情返回先缩再落:详情safeTop在24/82间跳(探针
+ // DETAIL top-row safeTop交替),pop后根页safe.top未落定,
+ // viewDidAppear/steady layout按瞬变safe+8二次计算先写
+ // 小值(32)再写回落定值(90)=内容先缩一截再下来。
+ // 同形态返回守卫窗内顶部只认离开前落定值,瞬变值不写;
+ // 形态真变(折叠/旋转)bucket不同放行,窗后steady再同步。
+ if(_frozenTop>0&&
+    NSDate.date.timeIntervalSince1970<_topGuardUntil&&
+    RootFormBucket(self)==_topGuardForm){
+  CrashLogWrite([NSString stringWithFormat:
+   @"LIST top-guard reject t=%.0f frozen=%.0f form=%ld",
+   t,_frozenTop,(long)_topGuardForm]);
+  return NO; }
  _frozenTop=t; _headerTop.constant=t; return YES;
 }
 - (NSString*)listSettleGeometryKey{
@@ -40565,6 +43223,75 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
      [stored addObject:group]; [self saveStoredGroupNames:stored]; } }
  _groupNames=nil;
  [self rebuildCapsules]; [self reload];
+}
+// 长按「合并到…」:只列同名且同类型的条目(书籍/听书/漫画/
+// 视频互不并),本地与在线可互选;合并走统一入口
+// MergeRecordsManual,含本地时默认保留/展示本地,点换源才切在线。
+- (void)pickMergeTargetForRecord:(NSDictionary*)r{
+ NSMutableArray*all=[NSMutableArray array];
+ if([self.recordKey isEqualToString:@"bookRecords"])
+  [all addObjectsFromArray:LocalBookRecords()];
+ [all addObjectsFromArray:[[NSUserDefaults standardUserDefaults]
+   arrayForKey:self.recordKey]?:@[]];
+ NSString*fromTable=MergeRecordTable(r,self.recordKey);
+ NSString*fromKey=MergeRecordIdentity(r);
+ NSString*nn=NormKey(r[@"name"]);
+ NSMutableArray*targets=[NSMutableArray array];
+ for(NSDictionary*t in all){
+  if([MergeRecordIdentity(t) isEqualToString:fromKey])continue;
+  if(!nn.length||![NormKey(t[@"name"]) isEqualToString:nn])continue;
+  if(!SameMergeType(r,fromTable,t,MergeRecordTable(t,self.recordKey)))
+   continue;
+  [targets addObject:t];
+ }
+ if(!targets.count){
+  UIAlertController*ac=[UIAlertController
+    alertControllerWithTitle:@"没有同名同类型条目" message:nil
+    preferredStyle:UIAlertControllerStyleAlert];
+  [ac addAction:[UIAlertAction actionWithTitle:@"好"
+    style:UIAlertActionStyleDefault handler:nil]];
+  [self presentViewController:ac animated:YES completion:nil];
+  return;
+ }
+ UIAlertController*ac=[UIAlertController
+   alertControllerWithTitle:[NSString stringWithFormat:@"合并「%@」到…",S(r[@"name"])]
+   message:nil
+   preferredStyle:UIAlertControllerStyleActionSheet];
+ __weak typeof(self)ws=self;
+ for(NSDictionary*t in targets){
+  BOOL tLocal=[S(t[@"localId"]) length]>0;
+  NSString*title=[NSString stringWithFormat:@"%@ · %@ · %@",
+   S(t[@"name"]),RecordMergeType(t,MergeRecordTable(t,self.recordKey)),
+   tLocal?@"本地导入":DisplayNameForSourceName(S(t[@"sourceName"]))];
+  NSString*toTable=MergeRecordTable(t,self.recordKey);
+  NSString*toKey=MergeRecordIdentity(t);
+  [ac addAction:[UIAlertAction actionWithTitle:title
+    style:UIAlertActionStyleDefault handler:^(UIAlertAction*a){
+     ListVC*s=ws; if(!s)return;
+     BOOL hasLocal=[S(r[@"localId"]) length]>0||tLocal;
+     UIAlertController*cf=[UIAlertController
+       alertControllerWithTitle:[NSString stringWithFormat:
+         @"合并到「%@」？",S(t[@"name"])]
+       message:hasLocal
+        ?@"合并后书架默认展示本地、默认打开本地,在线入口保留在换源名单里,点换源才切在线,进度取最新一条。"
+        :@"本条将从列表移除,其源入口保留在所选条目的换源名单里,进度取最新一条。"
+       preferredStyle:UIAlertControllerStyleAlert];
+     [cf addAction:[UIAlertAction actionWithTitle:@"取消"
+       style:UIAlertActionStyleCancel handler:nil]];
+     [cf addAction:[UIAlertAction actionWithTitle:@"合并"
+       style:UIAlertActionStyleDefault handler:^(UIAlertAction*a2){
+        if(MergeRecordsManual(fromTable,fromKey,toTable,toKey))
+         [s reload];
+       }]];
+     [s presentViewController:cf animated:YES completion:nil];
+    }]];
+ }
+ [ac addAction:[UIAlertAction actionWithTitle:@"取消"
+   style:UIAlertActionStyleCancel handler:nil]];
+ ac.popoverPresentationController.sourceView=self.view;
+ ac.popoverPresentationController.sourceRect=
+   CGRectMake(self.view.bounds.size.width/2,self.view.bounds.size.height/2,1,1);
+ [self presentViewController:ac animated:YES completion:nil];
 }
 - (void)pickGroupForRecords:(NSArray*)recs{
  if(!recs.count)return;
@@ -41034,6 +43761,7 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
  [self presentViewController:ac animated:YES completion:nil];
 }
 - (void)exportRecord:(NSDictionary*)r{
+ if(![S(r[@"localId"]) length])return; // 1.9.16 在线不导出
  NSFileManager*fm=[NSFileManager defaultManager];
  NSString*name=S(r[@"name"]).length?S(r[@"name"]):@"书籍";
  for(NSString*bad in @[@"/",@":",@"\\"])
@@ -41069,39 +43797,10 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
          file=[NSURL fileURLWithPath:dest];
      }
    }
- }else{
-   NSDictionary*src=nil; NSDictionary*book=BookForRecord(r,NO,&src);
-   NSString*dir=ChapterCacheDir(book,src,NO);
-   NSMutableArray*idxs=[NSMutableArray array];
-   for(NSString*f in [fm contentsOfDirectoryAtPath:dir error:nil])
-     if([f hasSuffix:@".json"])[idxs addObject:@(f.integerValue)];
-   [idxs sortUsingSelector:@selector(compare:)];
-   if(idxs.count){
-     NSMutableString*txt=[NSMutableString stringWithFormat:@"%@\n%@\n\n",
-       name,S(r[@"author"])];
-     NSRegularExpression*tag=[NSRegularExpression
-       regularExpressionWithPattern:@"<[^>]+>" options:0 error:nil];
-     for(NSNumber*n in idxs){
-       NSString*path=[dir stringByAppendingPathComponent:
-         [NSString stringWithFormat:@"%ld.json",(long)n.integerValue]];
-       id j=JSONParse([NSString stringWithContentsOfFile:path
-         encoding:NSUTF8StringEncoding error:nil]);
-       if(![j isKindOfClass:NSDictionary.class])continue;
-       NSString*body=DText(S(j[@"body"]));
-       body=[tag stringByReplacingMatchesInString:body options:0
-         range:NSMakeRange(0,body.length) withTemplate:@"\n"];
-       [txt appendFormat:@"%@\n\n%@\n\n",S(j[@"name"]),body];
-     }
-     NSString*dest=[tmp stringByAppendingPathComponent:
-       [name stringByAppendingPathExtension:@"txt"]];
-     if([txt writeToFile:dest atomically:YES
-         encoding:NSUTF8StringEncoding error:nil])
-       file=[NSURL fileURLWithPath:dest];
-   }
  }
  if(!file){
    UIAlertController*ac=[UIAlertController alertControllerWithTitle:@"暂无可导出内容"
-     message:@"网络书需先缓存章节（详情页缓存全本或阅读过）后再导出。"
+     message:@"本地书暂无可导出内容。"
      preferredStyle:UIAlertControllerStyleAlert];
    [ac addAction:[UIAlertAction actionWithTitle:@"好"
      style:UIAlertActionStyleDefault handler:nil]];
@@ -41237,11 +43936,19 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
      UIAction*multi=[UIAction actionWithTitle:@"多选"
        image:[UIImage systemImageNamed:@"checkmark.circle"] identifier:nil
        handler:^(__kindof UIAction*a){ [ws beginSelectingWith:r]; }];
-     if(ws.isVideo)return [UIMenu menuWithChildren:@[detail,group,multi,del]];
+     UIAction*merge=[UIAction actionWithTitle:@"合并到…"
+       image:[UIImage systemImageNamed:@"arrow.triangle.merge"]
+       identifier:nil
+       handler:^(__kindof UIAction*a){ [ws pickMergeTargetForRecord:r]; }];
+     if(ws.isVideo)
+       return [UIMenu menuWithChildren:@[detail,group,merge,multi,del]];
+     // 1.9.16 在线书籍不提供导出入口,只有本地书可导出
+     if(!local)
+       return [UIMenu menuWithChildren:@[detail,group,merge,multi,del]];
      UIAction*exp=[UIAction actionWithTitle:@"导出书籍"
        image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
        handler:^(__kindof UIAction*a){ [ws exportRecord:r]; }];
-     return [UIMenu menuWithChildren:@[detail,group,exp,multi,del]];
+     return [UIMenu menuWithChildren:@[detail,group,merge,exp,multi,del]];
    }];
 }
 - (void)collectionView:(UICollectionView*)cv willDisplayCell:(UICollectionViewCell*)c
@@ -41249,6 +43956,11 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
  if(ip.item%5==0)[self prefetchRecordsFrom:ip.item count:5]; // 滚动新进入视野的（每5格触发一次覆盖10条）
 }
 - (void)viewWillAppear:(BOOL)a{ [super viewWillAppear:a];
+ // 1.9.6 已有落定顶部值=从详情等页返回:开守卫窗冻结该值,
+ // 防pop期瞬变safe二次计算。首次出现_frozenTop=0不开窗。
+ if(_frozenTop>0){
+  _topGuardUntil=NSDate.date.timeIntervalSince1970+0.9;
+  _topGuardForm=RootFormBucket(self); }
  { CGFloat ft=RootFixedContentTop(self);
    if(ft>0)[self applyHeaderTop:ft]; } // 转场前定版
  [self reload];
@@ -42234,6 +44946,7 @@ static NSString *WebCaptchaFixJS(void){
 - (void)viewDidLoad{ [super viewDidLoad];
  self.title=[NSString stringWithFormat:@"%@ · 登录",SourceDisplayName(self.source)]; self.tableView.backgroundColor=AppThemeBgColor(); // 1.7.27 设置类底色统一(自定义背景/图透出)
  self.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever;
+ self.tableView.estimatedRowHeight=64; // 1.8.78 状态行自动行高要有估计值,副标题多行不被压
  _items=LoginUIItemsFresh(self.source,YES);
  _fields=[NSMutableDictionary dictionary];
  // java.reUiView() 桥：JS 改了状态后重渲染登录表单
@@ -42330,6 +45043,16 @@ static NSString *WebCaptchaFixJS(void){
  c.accessoryView=nil; c.accessoryType=UITableViewCellAccessoryNone;
  c.selectionStyle=UITableViewCellSelectionStyleDefault;
  c.textLabel.textColor=UIColor.labelColor; // 复用 cell 清掉上一行颜色
+ // 1.8.78 复用清理:全行共用一个复用标识,输入框是加进
+ // contentView 的子视图,cell 被复用成按钮/状态行时不摘就残留
+ // 重叠(番茄mini 菜单分支切换后 token/字体颜色框压在模式控制
+ // 行上,状态行被输入框约束压成 39 高、副标题溢出)。每行先摘
+ // 掉所有残留输入框,文本行再加自己的(_fields 持有对象,文字
+ // 不丢);图标与副标题行数一并复位,需要的行自己再设。
+ for(UIView*v in [c.contentView.subviews copy])
+   if([v isKindOfClass:UITextField.class])[v removeFromSuperview];
+ c.imageView.image=nil;
+ c.detailTextLabel.numberOfLines=0;
  // 0.1.117：原 section==0 无条件 return，下方网页登录/清除行成死代码，
  // 发现页登录按钮进来的登录页看不到网页登录入口。只让 row0 走状态行。
  if(ip.section==0&&ip.row==0){
@@ -50267,16 +52990,13 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
  NSUserDefaults*ud=[NSUserDefaults standardUserDefaults];
  if(ip.section==0){
   NSString*name=@"都阅";
-  UILabel*av=[self lab:@"都" size:26 weight:UIFontWeightSemibold color:UIColor.systemBlueColor];
+  UILabel*av=[self lab:[[name substringToIndex:1] uppercaseString] size:26 weight:UIFontWeightSemibold color:UIColor.systemBlueColor];
   av.textAlignment=NSTextAlignmentCenter;av.backgroundColor=[UIColor.systemBlueColor colorWithAlphaComponent:0.15];
   av.layer.cornerRadius=28;av.clipsToBounds=YES;
   av.translatesAutoresizingMaskIntoConstraints=NO;[cv addSubview:av];
   UILabel*n=[self lab:name size:20 weight:UIFontWeightSemibold color:UIColor.labelColor];
   n.translatesAutoresizingMaskIntoConstraints=NO;[cv addSubview:n];
-  UILabel*a=[self lab:[NSString stringWithFormat:@"书源 %lu 个 · 书架 %lu 本",
-    (unsigned long)[Engine shared].sources.count,
-    (unsigned long)([ud arrayForKey:@"bookRecords"]?:@[]).count]
-    size:14 weight:UIFontWeightRegular color:UIColor.secondaryLabelColor];
+  UILabel*a=[self lab:[NSString stringWithFormat:@"共 %lu 个书源",(unsigned long)[Engine shared].sources.count] size:14 weight:UIFontWeightRegular color:UIColor.secondaryLabelColor];
   a.translatesAutoresizingMaskIntoConstraints=NO;[cv addSubview:a];
   NSArray*recs=[ud arrayForKey:@"bookRecords"]?:@[];
   NSArray*vals=@[[NSString stringWithFormat:@"%ld 分钟",(long)[ud integerForKey:@"liuyue.readMinutesToday"]],
@@ -50468,7 +53188,7 @@ static void PushMineSetting(UIViewController*from,NSString*ident){
    BOOL isVideo=[pair[2] boolValue];
    NSMutableArray*items=[NSMutableArray array];
    for(NSDictionary*r in [[NSUserDefaults standardUserDefaults] arrayForKey:pair[0]]?:@[]){
-     NSString*sub=[NSString stringWithFormat:@"%@ · %@",S(r[@"author"]),S(r[@"sourceName"])];
+     NSString*sub=[NSString stringWithFormat:@"%@ · %@",S(r[@"author"]),DisplayNameForSourceName(S(r[@"sourceName"]))];
      NSString*hay=[NSString stringWithFormat:@"%@ %@ %@ %@",
        S(r[@"name"]),S(r[@"author"]),S(r[@"sourceName"]),S(r[@"kind"])];
      if(![self matches:hay query:nq])continue;
