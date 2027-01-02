@@ -29,7 +29,7 @@
 
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.9.17 正式版探针关(代码保留)
+#define YUEDU_DEBUG_PROBE 0 // 1.9.18 正式版探针关(代码保留)
 // 1.8.76 探针版本号读包内 Info.plist,不再写死(1.8.75 漏改显 1.8.74)
 static NSString *AppVersionStr(void){
  return NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"?"; }
@@ -6605,6 +6605,47 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
  }
  return @"";
 }
+// 1.9.18 详情选集只显真实集数:多线路目录(「线路 · X」卷头+
+// 各线重复同一批集)旧版抽屉把完整目录全列出来,111条里只有
+// 2集真实集数,其余全是线路重复,搜索同一集也按每条线路各出
+// 一个结果。定版:视频多线路时抽屉只列首组(自动优选/首线)
+// 集数,搜索只在首组内匹配(一集一个结果),计数=首组集数,
+// 与详情选集钮EffectiveChapterCount同一真相;进度在其他线时
+// 按组内序号映射到首组同集打勾/定位,序号超出首组不钳到末集、
+// 不打勾。小说/听书/无分组视频保持原目录全量(含卷名行)不变。
+static BOOL TocIsLineGroupedVideo(NSArray*chs,BOOL isVideo){
+ return isVideo&&ChapterLineGroupsOf(chs).count>=2;
+}
+static NSArray *TocDisplayIndices(NSArray*chs,BOOL isVideo){
+ if(TocIsLineGroupedVideo(chs,isVideo))
+  return ChapterLineGroupsOf(chs)[0][@"eps"]?:@[];
+ NSMutableArray*all=[NSMutableArray arrayWithCapacity:chs.count];
+ for(NSUInteger i=0;i<chs.count;i++)[all addObject:@(i)];
+ return all;
+}
+static NSInteger TocDisplayProgressIndex(NSArray*chs,BOOL isVideo,
+ NSInteger progress){
+ if(progress<0)return -1;
+ if(!TocIsLineGroupedVideo(chs,isVideo))return progress;
+ NSInteger ord=EpisodeOrdinalOf(chs,progress);
+ NSArray*eps=ChapterLineGroupsOf(chs)[0][@"eps"];
+ if(ord<0||ord>=(NSInteger)eps.count)return -1;
+ return [eps[ord] integerValue];
+}
+static NSArray *TocSearchMatches(NSArray*chs,BOOL isVideo,
+ NSString*query){
+ if(!TocIsLineGroupedVideo(chs,isVideo))
+  return ChapterSearchMatches(chs,query);
+ NSArray*display=TocDisplayIndices(chs,isVideo);
+ // 只在首组集数内搜:子目录匹配后下标映射回原目录,
+ // 序号/集号口径即真实集序,不再全扫各线重复集。
+ NSMutableArray*sub=[NSMutableArray arrayWithCapacity:display.count];
+ for(NSNumber*n in display)[sub addObject:chs[[n integerValue]]];
+ NSMutableArray*out=[NSMutableArray array];
+ for(NSNumber*m in ChapterSearchMatches(sub,query))
+  [out addObject:display[[m integerValue]]];
+ return out;
+}
 @interface TocVC : UITableViewController <UITextFieldDelegate>
 @property(nonatomic,strong)NSArray*chapters;
 @property(nonatomic,assign)BOOL isVideo;
@@ -6625,7 +6666,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
 - (void)viewDidLoad{
  [super viewDidLoad];
  AppThemeSetTableMode(self.tableView,3); // 1.8.58 阅读目录保持原样
- self.filtered=ChapterSearchMatches(self.chapters,@"");
+ self.filtered=TocSearchMatches(self.chapters,self.isVideo,@"");
  // 1.7.76 章节快速搜索:本地在线共用
  // 1.7.78 搜索框悬浮:旧版 tableHeader 随列表滚走,长目录
  // 滚到中间想搜还得滚回顶。改底部悬浮玻璃胶囊,始终在
@@ -6772,7 +6813,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
 }
 - (void)tocSearchCancel{
  self.searchField.text=@""; self.searchQuery=@"";
- self.filtered=ChapterSearchMatches(self.chapters,@"");
+ self.filtered=TocSearchMatches(self.chapters,self.isVideo,@"");
  [self.tableView reloadData];
  self.searchCancel.hidden=YES;
  [self layoutSearchFloat];
@@ -6781,7 +6822,7 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
 - (void)tocSearchChanged:(UITextField*)sb{
  NSString*text=sb.text?:@"";
  self.searchQuery=text;
- self.filtered=ChapterSearchMatches(self.chapters,text);
+ self.filtered=TocSearchMatches(self.chapters,self.isVideo,text);
  [self.tableView reloadData];
  if(text.length){
   [self.tableView setContentOffset:
@@ -6790,14 +6831,15 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
   CrashLogWrite([NSString stringWithFormat:
    @"TOC search qLen=%lu matches=%lu total=%lu",
    (unsigned long)text.length,(unsigned long)self.filtered.count,
-   (unsigned long)self.chapters.count]);
+   (unsigned long)TocDisplayIndices(self.chapters,self.isVideo).count]);
  }
 }
 - (void)viewDidAppear:(BOOL)animated{
  [super viewDidAppear:animated];
- if(self.drawerMode&&self.progressIndex>=0&&
-    self.progressIndex<(NSInteger)self.chapters.count){
-  NSUInteger row=[self.filtered indexOfObject:@(self.progressIndex)];
+ NSInteger dispProg=TocDisplayProgressIndex(self.chapters,
+   self.isVideo,self.progressIndex);
+ if(self.drawerMode&&dispProg>=0){
+  NSUInteger row=[self.filtered indexOfObject:@(dispProg)];
   if(row!=NSNotFound)
    [self.tableView scrollToRowAtIndexPath:
      [NSIndexPath indexPathForRow:row inSection:0]
@@ -6809,7 +6851,8 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
 }
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{
  if(self.searchQuery.length&&!self.filtered.count)return 1;
- return self.filtered.count?:self.chapters.count;
+ return self.filtered.count?:
+  TocDisplayIndices(self.chapters,self.isVideo).count;
 }
 - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip{
  UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"c"]?:[[UITableViewCell alloc]initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"];
@@ -6824,13 +6867,15 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
  c.selectionStyle=UITableViewCellSelectionStyleDefault;
  NSInteger idx=self.filtered.count?
   [self.filtered[ip.row] integerValue]:ip.row;
+ NSInteger dispProg=TocDisplayProgressIndex(self.chapters,
+  self.isVideo,self.progressIndex);
  c.textLabel.text=self.chapters[idx][@"name"]; c.textLabel.numberOfLines=1;
  if(self.drawerMode){
   // 0.1.103：跟随阅读主题色，17pt 保证可读；选中章加粗+底色
   NSDictionary*th=ReaderThemes();
   NSInteger ti=[ReaderSettings()[@"theme"] integerValue];
   UIColor*fg=self.isVideo?UIColor.labelColor:HexColor(th[@"fg"][ti]); // 1.8.69 选集随系统
-  BOOL cur=(idx==self.progressIndex);
+  BOOL cur=(idx==dispProg);
   c.backgroundColor=cur?[fg colorWithAlphaComponent:0.16]:UIColor.clearColor;
   c.contentView.backgroundColor=UIColor.clearColor;
   c.textLabel.textColor=fg;
@@ -6842,15 +6887,17 @@ static NSString *ChapterVolumeName(NSArray*chapters,NSInteger idx){
   c.selectedBackgroundView=[UIView new];
   c.selectedBackgroundView.backgroundColor=[fg colorWithAlphaComponent:0.14];
  }
- NSString*detail=(idx==self.progressIndex)
+ NSString*detail=(idx==dispProg)
   ?(self.isVideo?@"上次看到这里":@"上次读到这里"):nil;
- if(self.searchQuery.length){
+ // 1.9.18 多线路视频搜索结果不再标线路卷名(只剩首组一集一个)
+ if(self.searchQuery.length&&
+    !TocIsLineGroupedVideo(self.chapters,self.isVideo)){
   NSString*volName=ChapterVolumeName(self.chapters,idx);
   if(volName.length)detail=detail.length
    ?[NSString stringWithFormat:@"%@ · %@",detail,volName]:volName;
  }
  c.detailTextLabel.text=detail;
- c.accessoryType=(idx==self.progressIndex)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+ c.accessoryType=(idx==dispProg)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
  AppThemeApplyCardCell(c,t); // 1.8.50 卡片色统一
  return c;
 }
@@ -6924,7 +6971,8 @@ static TocDrawerVC *gTocDrawer=nil; // 挂窗口期间强持有，关闭释放
  _countLabel=[UILabel new];
  if(self.toc.chapters.count)
   _countLabel.text=[NSString stringWithFormat:@"共 %lu %@",
-   (unsigned long)self.toc.chapters.count,
+   (unsigned long)TocDisplayIndices(self.toc.chapters,
+    self.toc.isVideo).count,
    self.toc.isVideo?@"集":@"章"];
  _countLabel.font=[UIFont systemFontOfSize:13];
  _countLabel.textColor=[fg colorWithAlphaComponent:0.65];
@@ -7007,7 +7055,8 @@ static CGFloat TocDrawerPanelWidth(UIView*view,TocVC*toc){
  CGFloat maxW=ref/2.0;
  UIFont*font=[UIFont systemFontOfSize:17]; // 0.1.103 抽屉字号 17
  CGFloat need=base;
- for(NSDictionary*ch in toc.chapters){
+ for(NSNumber*dn in TocDisplayIndices(toc.chapters,toc.isVideo)){
+  NSDictionary*ch=toc.chapters[[dn integerValue]];
   NSString*name=ch[@"name"];
   if(![name isKindOfClass:NSString.class]||!name.length)continue;
   CGFloat tw=[name sizeWithAttributes:@{NSFontAttributeName:font}].width;
@@ -7023,7 +7072,8 @@ static CGFloat TocDrawerPanelWidth(UIView*view,TocVC*toc){
    @{NSFontAttributeName:[UIFont systemFontOfSize:20
      weight:UIFontWeightBold]}].width);
   NSString*count=[NSString stringWithFormat:@"共 %lu %@",
-   (unsigned long)toc.chapters.count,toc.isVideo?@"集":@"章"];
+   (unsigned long)TocDisplayIndices(toc.chapters,toc.isVideo).count,
+   toc.isVideo?@"集":@"章"];
   CGFloat countW=ceil([count sizeWithAttributes:
    @{NSFontAttributeName:[UIFont systemFontOfSize:13]}].width)+2;
   // 左边距16+标题+间隔8+总数+间隔8+X热区44(含右边距12)
