@@ -29,7 +29,7 @@
 
 // 1.0 发布:探针/日志按钮删除,代码全部保留备用。
 // 改为 1 即可恢复顶层探针+日志按钮与崩溃日志落盘。
-#define YUEDU_DEBUG_PROBE 0 // 1.9.18 正式版探针关(代码保留)
+#define YUEDU_DEBUG_PROBE 0 // 1.9.21 正式版探针关(代码保留)
 // 1.8.76 探针版本号读包内 Info.plist,不再写死(1.8.75 漏改显 1.8.74)
 static NSString *AppVersionStr(void){
  return NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"?"; }
@@ -7878,10 +7878,16 @@ static UIColor *AppThemeWindowBgColor(void){
 // 的亮线(非系统分割线,关线也关不掉);打开系统线还会把
 // 卡片背景形状改方角。改为 section 整块玻璃垫底、cell
 // 全透明、系统线恒关,分割线开关只控制自绘淡内缩线。
+// 1.9.21 退回 1.9.20 的转场推迟:真机返回暗色持续更久。
+// 整卡玻璃只管 table,书架等 collection 页的整屏压暗与它无关;
+// 把各 table 的对账挂到 transitionCoordinator 上反而拖长
+// 系统 pop 压暗的收尾。schedule 恢复 0.03s 直接 rebuild,
+// 只保留下面材质不变时复用玻璃层、不拆建 effect view。
 @interface AppThemeSectionGlass : NSObject
 @property(nonatomic,weak)UITableView*table;
 @property(nonatomic,strong)UIView*container;
 @property(nonatomic,copy)NSString*sig;
+@property(nonatomic,copy)NSString*effectSig;
 @property(nonatomic)BOOL pending;
 - (void)schedule;
 - (void)rebuild;
@@ -7897,7 +7903,8 @@ static UIColor *AppThemeWindowBgColor(void){
    ^{self.pending=NO;[self rebuild];});
 }
 - (void)teardown{
- [self.container removeFromSuperview]; self.container=nil; self.sig=nil;
+ [self.container removeFromSuperview]; self.container=nil;
+ self.sig=nil; self.effectSig=nil;
 }
 - (void)rebuild{
  UITableView*t=self.table; if(!t)return;
@@ -7940,7 +7947,39 @@ static UIColor *AppThemeWindowBgColor(void){
   for(NSNumber*yn in ys)[sig appendFormat:@",%.0f",yn.doubleValue];
  }
  if([sig isEqualToString:self.sig]&&self.container.superview==t)return;
- self.sig=sig;
+ // 1.9.20/1.9.21 材质没变、卡片数没变:复用已有玻璃层只改尺寸/
+ // 分割线,不拆建 effect view——新液态玻璃首帧亮度未落定
+ // 就是返回时暗变亮的叠加项,复用后几何变化也不闪。
+ NSString*effectSig=[NSString stringWithFormat:@"%ld-%d",
+   (long)AppThemeGlassStyle(),dark];
+ if(self.container.superview==t&&
+    [effectSig isEqualToString:self.effectSig]&&
+    self.container.subviews.count==rects.count&&rects.count>0){
+  self.sig=sig;
+  self.container.frame=CGRectMake(0,0,
+    MAX(t.contentSize.width,t.bounds.size.width),
+    MAX(t.contentSize.height,t.bounds.size.height));
+  [rects enumerateObjectsUsingBlock:
+   ^(NSValue*val,NSUInteger idx,BOOL*stop){
+    CGRect card=val.CGRectValue;
+    UIVisualEffectView*ev=self.container.subviews[idx];
+    ev.frame=card;
+    ev.layer.cornerRadius=t.style==UITableViewStylePlain?18:26;
+    for(UIView*line in [ev.contentView.subviews copy])
+     [line removeFromSuperview];
+    if(AppThemeCardSeparator()){
+     for(NSNumber*yn in bounds[idx]){
+      UIView*line=[[UIView alloc]initWithFrame:CGRectMake(
+        16,yn.doubleValue-0.25,card.size.width-32,0.5)];
+      line.backgroundColor=[UIColor.labelColor
+        colorWithAlphaComponent:0.16];
+      [ev.contentView addSubview:line];
+     }
+    }
+   }];
+  return;
+ }
+ self.sig=sig; self.effectSig=effectSig;
  if(!self.container){
   self.container=[[UIView alloc]init];
   self.container.tag=7730;
@@ -9236,10 +9275,11 @@ static NSString *CommentDayText(double ts){
 }
 - (void)viewDidLoad{
  [super viewDidLoad];
- self.view.backgroundColor=AppThemeBgColor(); // 1.8.58 不再写死米色
- self.tableView.backgroundColor=self.view.backgroundColor;
- AppThemeSetTableMode(self.tableView,3); // 卡片逐张玻璃,表本身跳过
- self.tableView.separatorStyle=UITableViewCellSeparatorStyleNone;
+ // 1.9.19 弹层本身是前景层,列表内容不再叠卡片玻璃/卡色
+ self.view.backgroundColor=UIColor.clearColor;
+ self.tableView.backgroundColor=UIColor.clearColor;
+ AppThemeSetTableMode(self.tableView,1);
+ self.tableView.separatorInset=UIEdgeInsetsMake(0,16,0,16);
  self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
   initWithBarButtonSystemItem:UIBarButtonSystemItemClose
   target:self action:@selector(closeTapped)];
@@ -9441,9 +9481,8 @@ static NSString *CommentDayText(double ts){
  UIView*card=[c.contentView viewWithTag:1];
  CGFloat rowH=[self tableView:t heightForRowAtIndexPath:ip];
  card.frame=CGRectMake(12,5,cardW,rowH-10);
- AppThemeApplyGlassToView(card,14); // 1.8.58 玻璃/卡片色统一
- card.layer.borderWidth=AppThemeCardGlass()?0:0.5;
- card.layer.borderColor=UIColor.separatorColor.CGColor;
+ card.backgroundColor=UIColor.clearColor; // 1.9.19 弹层内不叠前景
+ card.layer.borderWidth=0;
  UIImageView*av=(UIImageView*)[card viewWithTag:2];
  av.frame=CGRectMake(16,14,40,40); av.image=nil;
  NSString*avatar=S(it[@"avatar"]);
@@ -29634,6 +29673,21 @@ token:(NSInteger)token attempt:(NSInteger)attempt{
     NSString*fresh=FetchChapterBody(book,source,ch,idx,YES);
     if(fresh.length&&![fresh isEqualToString:cached]){
       ChapterCacheSave(book,source,idx,ch,fresh);
+      // 1.9.19 可见文字相同(仅空白/标签/属性变化)不二渲染:
+      // 章首打开不再因假变化整章重排、作废页池闪一下。
+      // 含图片时图片地址变化会影响排版,不走跳过。
+      if(![cached containsString:@"<img"]&&
+         ![fresh containsString:@"<img"]){
+       NSString*(^norm)(NSString*)=^(NSString*t){
+        return [[StripHTMLText(t) componentsSeparatedByCharactersInSet:
+          NSCharacterSet.whitespaceAndNewlineCharacterSet]
+          componentsJoinedByString:@""];
+       };
+       if([norm(cached) isEqualToString:norm(fresh)]){
+        CrashLogWrite(@"READER fresh same-visible skip rerender");
+        return;
+       }
+      }
       NSString*fdoc=IsHTMLBody(fresh)
           ?ReaderHTMLDocumentEx(fresh,title,bubbles,opts):nil;
       dispatch_async(dispatch_get_main_queue(),^{
@@ -34294,8 +34348,8 @@ static NSString *VideoProbeHostExt(NSURL*u){
   c.accessoryType=UITableViewCellAccessoryNone;
   c.detailTextLabel.text=nil;
   c.imageView.image=nil;
-  AppThemeSetTableMode(t,0);
-  AppThemeApplyCardCell(c,t); // 1.8.58 plain整卡玻璃
+  AppThemeSetTableMode(t,1); // 1.9.19 弹层列表透明,不叠整卡玻璃
+  AppThemeApplyCardCell(c,t);
   return c;
  }
  NSInteger idx=self.filtered.count?
@@ -34897,6 +34951,9 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  UITableViewController*vc=[UITableViewController new];
  vc.title=@"选择线路";
  vc.tableView.rowHeight=52;
+ vc.view.backgroundColor=UIColor.clearColor;
+ vc.tableView.backgroundColor=UIColor.clearColor;
+ AppThemeSetTableMode(vc.tableView,1); // 1.9.19 只弹层一层前景
  extern Class AudioChapterSheetDelegateClass(void);
  id del=[[AudioChapterSheetDelegateClass() alloc] init];
  [del setValue:rows forKey:@"chapters"];
@@ -36047,6 +36104,9 @@ static BOOL ParseStreamBody(NSString*body,NSURL**outURL,
  UITableViewController*vc=[UITableViewController new];
  vc.title=@"章节";
  vc.tableView.rowHeight=52;
+ vc.view.backgroundColor=UIColor.clearColor;
+ vc.tableView.backgroundColor=UIColor.clearColor;
+ AppThemeSetTableMode(vc.tableView,1); // 1.9.19 只弹层一层前景
  __weak typeof(self)ws=self;
  // 用关联对象挂数据源/代理块,避免另建类
  objc_setAssociatedObject(vc,"yueduAudioChapters",self.chapters,
@@ -43498,9 +43558,11 @@ static void RootSelectionNavApply(UIViewController*vc,BOOL selecting,
  _manageNames=[NSMutableArray arrayWithArray:_groupNames?:@[]];
  ManageGroupVC*vc=[ManageGroupVC new];
  vc.title=@"管理分组";
- vc.view.backgroundColor=AppThemeBgColor(); // 1.6.54 同insetGrouped表底
+ vc.view.backgroundColor=UIColor.clearColor; // 1.9.19 弹层本身前景
  _groupTable=[[UITableView alloc]initWithFrame:CGRectZero
    style:UITableViewStyleInsetGrouped];
+ _groupTable.backgroundColor=UIColor.clearColor;
+ AppThemeSetTableMode(_groupTable,1); // 列表不再叠整卡玻璃/卡色
  _groupTable.dataSource=self; _groupTable.delegate=self;
  _groupTable.dragDelegate=self; _groupTable.dropDelegate=self;
  _groupTable.dragInteractionEnabled=YES;
